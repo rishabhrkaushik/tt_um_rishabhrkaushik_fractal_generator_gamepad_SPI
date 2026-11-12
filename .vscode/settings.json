@@ -1,4 +1,6 @@
 {
   "verilog.linting.linter": "verilator",
+  "verilog.linting.verilator.includePath": ["src"],
+  "verilog.linting.verilator.arguments": "--timing -Wno-fatal",
   "verilog.formatting.verilogHDL.formatter": "verible-verilog-format"
 }
