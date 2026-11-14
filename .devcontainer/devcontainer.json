@@ -9,6 +9,13 @@
   "runArgs": [
     "--memory=10GB"
   ],
+  "forwardPorts": [6080],
+  "portsAttributes": {
+    "6080": {
+      "label": "Waveform desktop",
+      "onAutoForward": "silent"
+    }
+  },
   "customizations": {
     "vscode": {
       "settings": {
