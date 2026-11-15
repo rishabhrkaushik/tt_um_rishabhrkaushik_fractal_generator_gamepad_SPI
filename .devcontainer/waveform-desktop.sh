@@ -49,7 +49,9 @@ fi
 
 openbox &
 pids+=("$!")
-xterm -title "Waveform desktop" &
+xterm -title "Waveform desktop" \
+  -xrm 'XTerm*selectToClipboard: true' \
+  -xrm 'XTerm*VT100.translations: #override\n Ctrl Shift <Key>C: copy-selection(CLIPBOARD)\n Ctrl Shift <Key>V: insert-selection(CLIPBOARD)' &
 pids+=("$!")
 x11vnc -display "$display" -localhost -rfbport "$vnc_port" -forever -shared -nopw &
 pids+=("$!")
