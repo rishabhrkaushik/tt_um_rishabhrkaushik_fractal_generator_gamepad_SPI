@@ -19,10 +19,22 @@ module tt_um_example (
 
   localparam integer max_iteration = 16;
 
-  // Temporary fixed coordinate (-0.156040409, 1.083555546), rounded to Q4.12.
-  // Replace these constants with the coordinate-generating logic later.
-  localparam signed [15:0] cx = -16'sd639;
-  localparam signed [15:0] cy = 16'sd4438;
+  // Capture signed Q4.4 coordinates on each rising edge.
+  reg signed [7:0] cx_q4_4;
+  reg signed [7:0] cy_q4_4;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      cx_q4_4 <= 8'sd0;
+      cy_q4_4 <= 8'sd0;
+    end else begin
+      cx_q4_4 <= ui_in;
+      cy_q4_4 <= uio_in;
+    end
+  end
+
+  // Appending eight fractional zeroes converts Q4.4 to signed Q4.12.
+  wire signed [15:0] cx = {cx_q4_4, 8'b0};
+  wire signed [15:0] cy = {cy_q4_4, 8'b0};
   wire [7:0] iteration_count;
   wire escaped;
 
@@ -35,9 +47,9 @@ module tt_um_example (
 
   // Points that do not escape are black, regardless of their iteration count.
   assign uo_out  = escaped ? iteration_count : 8'd0;
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+  assign uio_out = 8'b0;
+  assign uio_oe  = 8'b0;  // All bidirectional pins are coordinate inputs.
 
-  wire _unused = &{ena, clk, rst_n, ui_in, uio_in, 1'b0};
+  wire _unused = &{ena, 1'b0};
 
 endmodule

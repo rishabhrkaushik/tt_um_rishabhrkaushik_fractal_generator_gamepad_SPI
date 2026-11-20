@@ -8,7 +8,7 @@ project:
   clock_hz:     2000000       # Clock frequency in Hz (or 0 if not applicable)
 
   # How many tiles your design occupies? A single tile is about 167x108 uM.
-  tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
+  tiles: "8x2"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
   top_module:  "tt_um_example"
@@ -24,34 +24,34 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "Input 0"
-  ui[1]: "Input 1"
-  ui[2]: "Input 2"
-  ui[3]: "Input 3"
-  ui[4]: "Input 4"
-  ui[5]: "Input 5"
-  ui[6]: "Input 6"
-  ui[7]: "Input 7"
+  ui[0]: "CX[0]"
+  ui[1]: "CX[1]"
+  ui[2]: "CX[2]"
+  ui[3]: "CX[3]"
+  ui[4]: "CX[4]"
+  ui[5]: "CX[5]"
+  ui[6]: "CX[6]"
+  ui[7]: "CX[7]"
 
   # Outputs
-  uo[0]: "Output 0"
-  uo[1]: "Output 1"
-  uo[2]: "Output 2"
-  uo[3]: "Output 3"
-  uo[4]: "Output 4"
-  uo[5]: "Output 5"
-  uo[6]: "Output 6"
-  uo[7]: "Output 7"
+  uo[0]: "ITERATION[0]"
+  uo[1]: "ITERATION[1]"
+  uo[2]: "ITERATION[2]"
+  uo[3]: "ITERATION[3]"
+  uo[4]: "ITERATION[4]"
+  uo[5]: "ITERATION[5]"
+  uo[6]: "ITERATION[6]"
+  uo[7]: "ITERATION[7]"
 
   # Bidirectional pins
-  uio[0]: "IO 0"
-  uio[1]: "IO 1"
-  uio[2]: "IO 2"
-  uio[3]: "IO 3"
-  uio[4]: "IO 4"
-  uio[5]: "IO 5"
-  uio[6]: "IO 6"
-  uio[7]: "IO 7"
+  uio[0]: "CY[0]"
+  uio[1]: "CY[1]"
+  uio[2]: "CY[2]"
+  uio[3]: "CY[3]"
+  uio[4]: "CY[4]"
+  uio[5]: "CY[5]"
+  uio[6]: "CY[6]"
+  uio[7]: "CY[7]"
 
 # Do not change!
 yaml_version: 6
