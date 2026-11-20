@@ -37,16 +37,37 @@ module tt_um_example (
   wire signed [15:0] cy = {cy_q4_4, 8'b0};
   wire [7:0] iteration_count;
   wire escaped;
+  wire core_busy;
+  wire core_done;
+
+  // Free-running: start a new point whenever the core is idle. Each point takes
+  // 1 load cycle + max_iteration iteration cycles.
+  wire core_start = !core_busy;
 
   mandelbrot_core #(.max_iteration(max_iteration)) core (
+    .clk(clk),
+    .rst_n(rst_n),
+    .start(core_start),
     .cx(cx),
     .cy(cy),
+    .busy(core_busy),
+    .done(core_done),
     .iteration_count(iteration_count),
     .escaped(escaped)
   );
 
+  // Hold the last finished result on the outputs while the next point runs.
   // Points that do not escape are black, regardless of their iteration count.
-  assign uo_out  = escaped ? iteration_count : 8'd0;
+  reg [7:0] result;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      result <= 8'd0;
+    end else if (core_done) begin
+      result <= escaped ? iteration_count : 8'd0;
+    end
+  end
+
+  assign uo_out  = result;
   assign uio_out = 8'b0;
   assign uio_oe  = 8'b0;  // All bidirectional pins are coordinate inputs.
 

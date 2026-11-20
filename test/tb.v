@@ -24,14 +24,22 @@ module tb ();
   wire [7:0] uio_oe;
 `ifndef GL_TEST
   // Exercise the same core with test-controlled coordinates without using pins.
+  reg core_start;
   reg signed [15:0] core_cx;
   reg signed [15:0] core_cy;
+  wire core_busy;
+  wire core_done;
   wire [7:0] core_iteration_count;
   wire core_escaped;
 
   mandelbrot_core test_core (
+      .clk(clk),
+      .rst_n(rst_n),
+      .start(core_start),
       .cx(core_cx),
       .cy(core_cy),
+      .busy(core_busy),
+      .done(core_done),
       .iteration_count(core_iteration_count),
       .escaped(core_escaped)
   );

@@ -16,17 +16,24 @@ The real coordinate is supplied on `ui_in[7:0]` and the imaginary coordinate on
 as inputs (`uio_oe` is zero).
 
 Both coordinates are captured together on each rising edge of `clk`. A low
-`rst_n` synchronously clears them to zero instead. The captured values are
-converted to Q4.12 and evaluated by the combinational Mandelbrot core. The
-output `uo_out` is the escape iteration, or zero when the point remains bounded
-through 16 iterations. Allow time for the combinational result to settle after
-the clock edge.
+`rst_n` synchronously clears them, the core and the output to zero instead.
+
+The captured values are converted to Q4.12 and evaluated by a sequential
+Mandelbrot core that computes one iteration per clock cycle. It runs
+free: whenever it is idle it latches the current coordinates, spends one load
+cycle plus 16 iteration cycles on them (always 16, even if the point escapes
+earlier), then starts on the coordinates present at that time. A new result is
+therefore produced every 17 clock cycles.
+
+The output `uo_out` is registered and holds the escape iteration of the last
+finished point, or zero when that point remained bounded through 16 iterations.
 
 ## How to test
 
-Apply Q4.4 coordinates to both input buses and pulse the clock. For example,
-`ui_in = 0x18` and `uio_in = 0x00` represent 1.5 + 0i and produce 2 on
-`uo_out` once the output settles.
+Apply Q4.4 coordinates to both input buses while the clock runs. After the
+inputs change, `uo_out` keeps the previous result for at least 18 rising edges
+and shows the new result within 35 rising edges. For example, `ui_in = 0x18` and
+`uio_in = 0x00` represent 1.5 + 0i and produce 2 on `uo_out`.
 
 ## External hardware
 
