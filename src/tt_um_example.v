@@ -4,6 +4,7 @@
  */
 
 `default_nettype none
+`timescale 1ns / 1ps
 
 module tt_um_example (
     input  wire [7:0] ui_in,    // Dedicated inputs
@@ -16,25 +17,27 @@ module tt_um_example (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // 16-bit signed Q4.12 registers (4 integer bits incl. sign, 12 fractional bits)
-  reg signed [15:0] cx;    // Cx
-  reg signed [15:0] cy;    // Cy
-  reg signed [15:0] step;  // step
+  localparam integer max_iteration = 16;
 
-  always @(posedge clk) begin
-    if (!rst_n) begin
-      cx   <= 16'sd0;
-      cy   <= 16'sd0;
-      step <= 16'sd0;
-    end
-  end
+  // Temporary fixed complex coordinate in signed Q4.12 format.
+  // Replace these constants with the coordinate-generating logic later.
+  localparam signed [15:0] cx = 16'sd0;
+  localparam signed [15:0] cy = 16'sd0;
+  wire [7:0] iteration_count;
+  wire escaped;
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
+  mandelbrot_core #(.max_iteration(max_iteration)) core (
+    .cx(cx),
+    .cy(cy),
+    .iteration_count(iteration_count),
+    .escaped(escaped)
+  );
+
+  // Points that do not escape are black, regardless of their iteration count.
+  assign uo_out  = escaped ? iteration_count : 8'd0;
   assign uio_out = 0;
   assign uio_oe  = 0;
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, cx, cy, step, 1'b0};
+  wire _unused = &{ena, clk, rst_n, ui_in, uio_in, 1'b0};
 
 endmodule

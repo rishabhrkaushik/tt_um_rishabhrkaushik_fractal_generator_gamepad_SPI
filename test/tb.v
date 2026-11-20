@@ -22,6 +22,20 @@ module tb ();
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
+`ifndef GL_TEST
+  // Exercise the same core with test-controlled coordinates without using pins.
+  reg signed [15:0] core_cx;
+  reg signed [15:0] core_cy;
+  wire [7:0] core_iteration_count;
+  wire core_escaped;
+
+  mandelbrot_core test_core (
+      .cx(core_cx),
+      .cy(core_cy),
+      .iteration_count(core_iteration_count),
+      .escaped(core_escaped)
+  );
+`endif
 `ifdef GL_TEST
   wire VPWR = 1'b1;
   wire VGND = 1'b0;
