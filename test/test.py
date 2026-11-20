@@ -24,8 +24,19 @@ async def test_project(dut):
     dut.uio_in.value = 0
     dut.rst_n.value = 1
     await Timer(1, unit="ns")
-    # The top-level constants are currently 0 + 0i, which is black.
-    assert int(dut.uo_out.value) == 0
+    # The fixed top-level coordinate escapes at iteration 8.
+    assert int(dut.uo_out.value) == 8
+    assert int(dut.uio_out.value) == 0
+    assert int(dut.uio_oe.value) == 0
+
+    # Unused inputs must not affect the fixed-coordinate result.
+    dut.ui_in.value = 0xFF
+    dut.uio_in.value = 0xFF
+    dut.ena.value = 0
+    dut.rst_n.value = 0
+    dut.clk.value = 1
+    await Timer(1, unit="ns")
+    assert int(dut.uo_out.value) == 8
 
     # The standalone core is available in RTL simulation, not gate-level runs.
     if not hasattr(dut, "core_cx"):

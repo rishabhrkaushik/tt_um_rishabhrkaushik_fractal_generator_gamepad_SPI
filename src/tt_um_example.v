@@ -19,10 +19,10 @@ module tt_um_example (
 
   localparam integer max_iteration = 16;
 
-  // Temporary fixed complex coordinate in signed Q4.12 format.
+  // Temporary fixed coordinate (-0.156040409, 1.083555546), rounded to Q4.12.
   // Replace these constants with the coordinate-generating logic later.
-  localparam signed [15:0] cx = 16'sd0;
-  localparam signed [15:0] cy = 16'sd0;
+  localparam signed [15:0] cx = -16'sd639;
+  localparam signed [15:0] cy = 16'sd4438;
   wire [7:0] iteration_count;
   wire escaped;
 
