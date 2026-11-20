@@ -19,6 +19,23 @@ To learn more and get started, visit https://tinytapeout.com.
 
 The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
 
+## Local hardening reports
+
+Run `./tools/harden.sh --comment "description of this build"` to harden locally and
+record an optional build comment. Set `PDK` to select a technology; it defaults
+to `sky130A`. The flow requires the Tiny Tapeout tools, LibreLane, Docker, and
+the selected PDK.
+
+Each run appends a row to `logs/build_logs.md` and writes a separate UTC
+timestamped log containing the commit ID. The summary includes the target tile
+count, standard-cell instance area and its percentage of core area, cell counts
+by category, and diagnostics. Diagnostic counts are unique captured messages,
+not necessarily the total number of individual violations (a message can
+summarize many warnings).
+Area and cell counts may be unavailable if a build fails. A successful build
+means the hardening command completed successfully; warnings and reporting
+errors are shown separately. Running hardening replaces `runs/wokwi`.
+
 ## Enable GitHub actions to build the results page
 
 - [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
