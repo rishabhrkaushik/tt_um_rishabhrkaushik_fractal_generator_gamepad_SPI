@@ -15,6 +15,10 @@ module tb ();
 
   // Wire up the inputs and outputs:
   reg clk;
+  // Count every rising edge, including those while the DUT is in reset.
+  reg [63:0] clock_count = 0;
+  always @(posedge clk) clock_count <= clock_count + 1'b1;
+
   reg rst_n;
   reg ena;
   reg [7:0] ui_in;
