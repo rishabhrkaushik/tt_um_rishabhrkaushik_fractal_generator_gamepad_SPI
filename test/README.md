@@ -34,6 +34,14 @@ This will generate `tb.vcd` instead of `tb.fst`.
 
 ## How to view the waveform file
 
+In the dev container, the VS Code Surfer extension may fail to open waveforms (it needs WebGL). Use the virtual desktop instead:
+
+```sh
+.devcontainer/waveform-desktop.sh   # optionally: SCREEN_SIZE=2560x1440
+```
+
+Then open forwarded port 6080 at `/vnc.html?autoconnect=true&resize=scale` (the display scales to fit the browser window) and run the commands below in the desktop terminal.
+
 Using GTKWave
 
 ```sh

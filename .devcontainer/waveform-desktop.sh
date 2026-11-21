@@ -27,7 +27,7 @@ unset WAYLAND_DISPLAY
 export GDK_BACKEND=x11
 export LIBGL_ALWAYS_SOFTWARE=1
 export WGPU_BACKEND=gl
-Xvfb "$display" -screen 0 1280x800x24 -nolisten tcp -ac &
+Xvfb "$display" -screen 0 "${SCREEN_SIZE:-1920x1080}x24" -nolisten tcp -ac &
 pids+=("$!")
 
 ready=false
@@ -49,7 +49,7 @@ fi
 
 openbox &
 pids+=("$!")
-xterm -title "Waveform desktop" \
+xterm -title "Waveform desktop" -maximized -fa Monospace -fs 12 \
   -xrm 'XTerm*selectToClipboard: true' \
   -xrm 'XTerm*VT100.translations: #override\n Ctrl Shift <Key>C: copy-selection(CLIPBOARD)\n Ctrl Shift <Key>V: insert-selection(CLIPBOARD)' &
 pids+=("$!")
@@ -78,7 +78,7 @@ if [[ "$ready" != true ]]; then
   exit 1
 fi
 
-echo "Waveform desktop: open forwarded port $web_port in VS Code, then /vnc.html."
+echo "Waveform desktop: open forwarded port $web_port in VS Code, then /vnc.html?autoconnect=true&resize=scale"
 echo "In the desktop terminal, run gtkwave test/tb.fst or surfer test/tb.fst."
 echo "Press Ctrl+C here to stop the desktop."
 if wait -n "${pids[0]}" "${pids[1]}" "${pids[3]}" "${pids[4]}"; then
