@@ -2,14 +2,16 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// Sequential escape calculation: one iteration per clock cycle.
+// Sequential escape calculation: one iteration every two clock cycles, using
+// a single shared multiplier.
 // Coordinates are signed Q4.12 values.
 //
 // Protocol:
 //   - While busy is low, a high start on a rising edge latches cx/cy and
 //     begins a new point. start is ignored while busy is high.
-//   - The core then runs exactly max_iteration cycles (it does not stop early;
-//     after escaping, the state is frozen as in the original unrolled loop).
+//   - The core then runs exactly 2 * max_iteration cycles (it does not stop
+//     early; after escaping, the state is frozen as in the original unrolled
+//     loop).
 //   - done pulses high for one cycle when iteration_count/escaped are final.
 //     They stay stable until the next start.
 //   - max_iteration must be 1..255 (iteration_count and the step counter are
@@ -32,50 +34,49 @@ module mandelbrot_core #(
   reg signed [15:0] cy_latched;
   reg signed [15:0] x;
   reg signed [15:0] y;
-  reg [7:0] step;  // Iteration number being computed this cycle (1-based).
+  reg [7:0] step;  // Iteration number being computed (1-based).
+  // Phase 0 computes the new x, phase 1 the new y. x and y are updated at the
+  // end of phase 1, so both phases see the same z.
+  reg phase;
+  reg signed [15:0] x_next;  // New x computed in phase 0.
+  reg x_next_out;            // New x fails the escape test.
 
-  // One iteration of the original loop body, evaluated on the registered x/y.
-  reg signed [31:0] x_squared;
-  reg signed [31:0] y_squared;
-  reg signed [31:0] xy_product;
-  reg signed [31:0] cx_scaled;
-  reg signed [31:0] cy_scaled;
-  reg signed [31:0] next_x;
-  reg signed [31:0] next_y;
-  reg signed [31:0] magnitude_squared;
-  reg signed [15:0] x_update;
-  reg signed [15:0] y_update;
+  // Shared datapath: one multiply, add, rescale and range check.
+  //   phase 0: (x + y) * (x - y) + cx = x^2 - y^2 + cx
+  //   phase 1: (2x) * y + cy          = 2xy + cy
+  // x and y only ever hold values with |v| <= 2.0 (8192), because a point that
+  // fails the escape test freezes its state. So x + y, x - y and 2x stay
+  // within +/-16384 and fit in 16 bits.
+  reg signed [15:0] mul_a;
+  reg signed [15:0] mul_b;
+  reg signed [15:0] c_sel;
+  reg signed [31:0] product;
+  reg signed [31:0] c_scaled;
+  reg signed [31:0] next_v;
+  reg next_v_out;
   reg step_escaped;
 
   always @* begin
-    cx_scaled = {{16{cx_latched[15]}}, cx_latched} <<< 12;
-    cy_scaled = {{16{cy_latched[15]}}, cy_latched} <<< 12;
-
-    x_update = x;
-    y_update = y;
-    magnitude_squared = 32'sd0;
-    step_escaped = 1'b0;
-
-    x_squared = $signed(x) * $signed(x);
-    y_squared = $signed(y) * $signed(y);
-    xy_product = $signed(x) * $signed(y);
-    next_x = (x_squared - y_squared + cx_scaled) >>> 12;
-    next_y = ((xy_product <<< 1) + cy_scaled) >>> 12;
-
-    // Check before narrowing: an escaped result can exceed Q4.12 range.
-    if (next_x > 32'sd8192 || next_x < -32'sd8192 ||
-        next_y > 32'sd8192 || next_y < -32'sd8192) begin
-      step_escaped = 1'b1;
+    if (!phase) begin
+      mul_a = x + y;
+      mul_b = x - y;
+      c_sel = cx_latched;
     end else begin
-      x_update = next_x[15:0];
-      y_update = next_y[15:0];
-      x_squared = $signed(x_update) * $signed(x_update);
-      y_squared = $signed(y_update) * $signed(y_update);
-      magnitude_squared = x_squared + y_squared;
-      if (magnitude_squared > 32'sd67108864) begin
-        step_escaped = 1'b1;
-      end
+      mul_a = x <<< 1;
+      mul_b = y;
+      c_sel = cy_latched;
     end
+
+    product = $signed(mul_a) * $signed(mul_b);
+    c_scaled = {{16{c_sel[15]}}, c_sel} <<< 12;
+    next_v = (product + c_scaled) >>> 12;
+
+    // Escape test: |x| > 2 or |y| > 2 (a box around the radius-2 circle).
+    // There is no separate |z|^2 > 4 check. Any point outside the circle
+    // still escapes, so the set is the same; some points just escape a little
+    // later. Check before narrowing: an escaped result can exceed Q4.12 range.
+    next_v_out = next_v > 32'sd8192 || next_v < -32'sd8192;
+    step_escaped = x_next_out || next_v_out;
   end
 
   always @(posedge clk) begin
@@ -85,6 +86,9 @@ module mandelbrot_core #(
       x <= 16'sd0;
       y <= 16'sd0;
       step <= 8'd0;
+      phase <= 1'b0;
+      x_next <= 16'sd0;
+      x_next_out <= 1'b0;
       busy <= 1'b0;
       done <= 1'b0;
       iteration_count <= max_iteration[7:0];
@@ -99,18 +103,25 @@ module mandelbrot_core #(
           x <= 16'sd0;
           y <= 16'sd0;
           step <= 8'd1;
+          phase <= 1'b0;
           busy <= 1'b1;
           // A point that stays bounded has reached the maximum iteration count.
           iteration_count <= max_iteration[7:0];
           escaped <= 1'b0;
         end
+      end else if (!phase) begin
+        x_next <= next_v[15:0];
+        x_next_out <= next_v_out;
+        phase <= 1'b1;
       end else begin
+        phase <= 1'b0;
         if (!escaped) begin
-          x <= x_update;
-          y <= y_update;
           if (step_escaped) begin
             iteration_count <= step;
             escaped <= 1'b1;
+          end else begin
+            x <= x_next;
+            y <= next_v[15:0];
           end
         end
 

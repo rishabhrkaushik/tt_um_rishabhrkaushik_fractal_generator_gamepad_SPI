@@ -41,7 +41,7 @@ module tt_um_example (
   wire core_done;
 
   // Free-running: start a new point whenever the core is idle. Each point takes
-  // 1 load cycle + max_iteration iteration cycles.
+  // 1 load cycle + 2 * max_iteration iteration cycles (2 cycles per iteration).
   wire core_start = !core_busy;
 
   mandelbrot_core #(.max_iteration(max_iteration)) core (

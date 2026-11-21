@@ -9,14 +9,15 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 MAX_ITERATION = 16
 Q_SCALE = 1 << 12
 
-# The free-running top level spends 1 load cycle plus MAX_ITERATION iteration
-# cycles per point. After the input pins change, the new coordinate reaches
-# the input register on the next rising edge; the core latches it on its next
-# load (1 to CYCLES_PER_RESULT edges later) and the result register updates
-# CYCLES_PER_RESULT edges after that. So the output keeps the previous result
+# The free-running top level spends 1 load cycle plus 2 * MAX_ITERATION
+# iteration cycles per point (the core takes 2 cycles per iteration). After the
+# input pins change, the new coordinate reaches the input register on the next
+# rising edge; the core latches it on its next load (1 to CYCLES_PER_RESULT
+# edges later) and the result register updates CYCLES_PER_RESULT edges after
+# that. So the output keeps the previous result
 # for at least HOLD_CYCLES rising edges and shows the new result after at most
 # RESULT_LATENCY rising edges. Both bounds are tight.
-CYCLES_PER_RESULT = MAX_ITERATION + 1
+CYCLES_PER_RESULT = 2 * MAX_ITERATION + 1
 HOLD_CYCLES = 1 + CYCLES_PER_RESULT
 RESULT_LATENCY = 1 + 2 * CYCLES_PER_RESULT
 
@@ -121,8 +122,9 @@ async def test_project(dut):
         dut.core_cx.value = q4_12(-8.0)
         dut.core_cy.value = q4_12(-8.0)
 
-        # Exactly MAX_ITERATION cycles from start to done, regardless of escape.
-        for _ in range(MAX_ITERATION):
+        # Exactly 2 * MAX_ITERATION cycles from start to done, regardless of
+        # escape.
+        for _ in range(2 * MAX_ITERATION):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
             await rising_then_settle(dut)
