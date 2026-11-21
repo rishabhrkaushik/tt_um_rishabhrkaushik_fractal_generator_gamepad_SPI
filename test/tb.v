@@ -47,6 +47,34 @@ module tb ();
       .iteration_count(core_iteration_count),
       .escaped(core_escaped)
   );
+
+  // A second gamepad receiver on the same Pmod pins, so the test can check
+  // every decoded button (the top level only uses the D-pad).
+  wire pad_b, pad_y, pad_select, pad_start;
+  wire pad_up, pad_down, pad_left, pad_right;
+  wire pad_a, pad_x, pad_l, pad_r;
+  wire pad_is_present;
+
+  gamepad_pmod_single test_gamepad (
+      .clk(clk),
+      .rst_n(rst_n),
+      .pmod_latch(ui_in[4]),
+      .pmod_clk(ui_in[5]),
+      .pmod_data(ui_in[6]),
+      .b(pad_b),
+      .y(pad_y),
+      .select(pad_select),
+      .start(pad_start),
+      .up(pad_up),
+      .down(pad_down),
+      .left(pad_left),
+      .right(pad_right),
+      .a(pad_a),
+      .x(pad_x),
+      .l(pad_l),
+      .r(pad_r),
+      .is_present(pad_is_present)
+  );
 `endif
 `ifdef GL_TEST
   wire VPWR = 1'b1;

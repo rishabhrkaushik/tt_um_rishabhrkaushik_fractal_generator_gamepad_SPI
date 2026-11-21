@@ -8,7 +8,7 @@ project:
   clock_hz:     2000000       # Clock frequency in Hz (or 0 if not applicable)
 
   # How many tiles your design occupies? A single tile is about 167x108 uM.
-  tiles: "1x2"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
+  tiles: "2x2"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2 or 8x2
 
   # Your top module name must start with "tt_um_". Make it unique by including your github username:
   top_module:  "tt_um_example"
@@ -19,19 +19,20 @@ project:
   source_files:
     - "tt_um_example.v"
     - "mandelbrot_core.v"
+    - "gamepad_pmod.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "CX[0]"
-  ui[1]: "CX[1]"
-  ui[2]: "CX[2]"
-  ui[3]: "CX[3]"
-  ui[4]: "CX[4]"
-  ui[5]: "CX[5]"
-  ui[6]: "CX[6]"
-  ui[7]: "CX[7]"
+  ui[0]: ""
+  ui[1]: ""
+  ui[2]: ""
+  ui[3]: ""
+  ui[4]: "GAMEPAD_LATCH"
+  ui[5]: "GAMEPAD_CLK"
+  ui[6]: "GAMEPAD_DATA"
+  ui[7]: ""
 
   # Outputs
   uo[0]: "ITERATION[0]"
@@ -44,14 +45,14 @@ pinout:
   uo[7]: "ITERATION[7]"
 
   # Bidirectional pins
-  uio[0]: "CY[0]"
-  uio[1]: "CY[1]"
-  uio[2]: "CY[2]"
-  uio[3]: "CY[3]"
-  uio[4]: "CY[4]"
-  uio[5]: "CY[5]"
-  uio[6]: "CY[6]"
-  uio[7]: "CY[7]"
+  uio[0]: ""
+  uio[1]: ""
+  uio[2]: ""
+  uio[3]: ""
+  uio[4]: ""
+  uio[5]: ""
+  uio[6]: ""
+  uio[7]: ""
 
 # Do not change!
 yaml_version: 6
