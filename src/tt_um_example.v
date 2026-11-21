@@ -20,6 +20,7 @@ module tt_um_example (
   localparam integer max_iteration = 16;
 
   // Gamepad Pmod on ui_in[4] (latch), ui_in[5] (clk) and ui_in[6] (data).
+  wire pad_start;
   wire pad_up;
   wire pad_down;
   wire pad_left;
@@ -34,7 +35,7 @@ module tt_um_example (
     .b(),
     .y(),
     .select(),
-    .start(),
+    .start(pad_start),
     .up(pad_up),
     .down(pad_down),
     .left(pad_left),
@@ -47,58 +48,144 @@ module tt_um_example (
   );
 
   // A press is a 0 -> 1 change of a button in the latched gamepad report.
-  // Holding a button moves the coordinate once; repeated reports with the
-  // button still held do not move it again.
-  reg [3:0] pad_prev;  // {up, down, left, right} from the previous cycle.
+  // Holding a button acts once; repeated reports with the button still held
+  // do not act again.
+  reg [4:0] pad_prev;  // {start, up, down, left, right} from the previous cycle.
+  wire start_pressed = pad_start && !pad_prev[4];
   wire up_pressed    = pad_up    && !pad_prev[3];
   wire down_pressed  = pad_down  && !pad_prev[2];
   wire left_pressed  = pad_left  && !pad_prev[1];
   wire right_pressed = pad_right && !pad_prev[0];
 
-  // Coordinate increment, signed Q4.28: round(0.0025 * 2^28).
+  // Coordinate increment, signed Q4.28: round(0.0025 * 2^28). It is both the
+  // distance cx/cy move per D-pad press and the distance between pixels.
   reg signed [31:0] step;
 
-  // Coordinates, signed Q4.28. Both start at 0 + 0i. Up/down move cy and
-  // right/left move cx by one step per press. Values wrap at +/-8.
+  // Frame size in pixels.
+  reg [9:0] width;
+  reg [8:0] height;
+
+  // Centre of the frame, signed Q4.28. Both start at 0 + 0i. Up/down move cy
+  // and right/left move cx by one step (one pixel) per press. Values wrap at
+  // +/-8. Opposite presses in the same report cancel out.
   reg signed [31:0] cx_q4_28;
   reg signed [31:0] cy_q4_28;
+  wire move_x = right_pressed != left_pressed;
+  wire move_y = up_pressed != down_pressed;
+  wire signed [31:0] cx_next = !move_x       ? cx_q4_28 :
+                               right_pressed ? cx_q4_28 + step : cx_q4_28 - step;
+  wire signed [31:0] cy_next = !move_y       ? cy_q4_28 :
+                               up_pressed    ? cy_q4_28 + step : cy_q4_28 - step;
+
+  // Frame scan. Pressing Start renders width x height pixels, row by row, from
+  // (cx - width/2 * step, cy - height/2 * step) up to
+  // (cx + (width/2 - 1) * step, cy + (height/2 - 1) * step): x increases along
+  // a row, y increases from row to row. When the frame is finished, or cx/cy
+  // change, the scan stops and waits for the next Start press. Start during a
+  // frame restarts it.
+  //
+  // The left edge of a row is reached without a multiplier: px is loaded with
+  // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
+  // cycles). Before the first row py is moved down by height/2 steps in the
+  // same way, in parallel. Each pixel then takes one core run (33 cycles).
+  localparam [1:0] IDLE      = 2'd0;
+  localparam [1:0] ROW_SETUP = 2'd1;
+  localparam [1:0] RENDER    = 2'd2;
+  reg [1:0] state;
+  reg [9:0] x_cnt;    // ROW_SETUP: steps taken so far. RENDER: column of px.
+  reg [8:0] y_cnt;    // Row of py.
+  reg setup_y;        // This ROW_SETUP also moves py (first row only).
+  reg signed [31:0] px_q4_28;  // Coordinates of the next pixel to start.
+  reg signed [31:0] py_q4_28;
+
+  wire setup_x_done = x_cnt >= {1'b0, width[9:1]};
+  wire setup_y_done = !setup_y || x_cnt >= {2'b0, height[8:1]};
+  wire row_last     = x_cnt == width - 10'd1;
+  wire frame_last   = y_cnt == height - 9'd1;
+
+  wire core_busy;
+  wire core_done;
+  // Start a new pixel whenever the core is idle during RENDER. Each pixel
+  // takes 1 load cycle + 2 * max_iteration iteration cycles.
+  wire core_start = state == RENDER && !core_busy;
+
   always @(posedge clk) begin
     if (!rst_n) begin
       step <= 32'sd671089;
-      pad_prev <= 4'b0;
+      width <= 10'd800;
+      height <= 9'd480;
+      pad_prev <= 5'b0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
+      state <= IDLE;
+      x_cnt <= 10'd0;
+      y_cnt <= 9'd0;
+      setup_y <= 1'b0;
+      px_q4_28 <= 32'sd0;
+      py_q4_28 <= 32'sd0;
     end else begin
-      pad_prev <= {pad_up, pad_down, pad_left, pad_right};
-      // Opposite presses in the same report cancel out.
-      if (right_pressed != left_pressed) begin
-        cx_q4_28 <= right_pressed ? cx_q4_28 + step : cx_q4_28 - step;
-      end
-      if (up_pressed != down_pressed) begin
-        cy_q4_28 <= up_pressed ? cy_q4_28 + step : cy_q4_28 - step;
+      pad_prev <= {pad_start, pad_up, pad_down, pad_left, pad_right};
+      cx_q4_28 <= cx_next;
+      cy_q4_28 <= cy_next;
+
+      if (start_pressed) begin
+        // Start wins over a move in the same report: render the new centre.
+        px_q4_28 <= cx_next;
+        py_q4_28 <= cy_next;
+        x_cnt <= 10'd0;
+        y_cnt <= 9'd0;
+        setup_y <= 1'b1;
+        state <= ROW_SETUP;
+      end else if (move_x || move_y) begin
+        state <= IDLE;
+      end else begin
+        case (state)
+          ROW_SETUP: begin
+            if (!setup_x_done) px_q4_28 <= px_q4_28 - step;
+            if (!setup_y_done) py_q4_28 <= py_q4_28 - step;
+            if (setup_x_done && setup_y_done) begin
+              x_cnt <= 10'd0;
+              setup_y <= 1'b0;
+              state <= RENDER;
+            end else begin
+              x_cnt <= x_cnt + 10'd1;
+            end
+          end
+          RENDER: begin
+            if (core_start) begin  // The core latches px/py this cycle.
+              if (!row_last) begin
+                x_cnt <= x_cnt + 10'd1;
+                px_q4_28 <= px_q4_28 + step;
+              end else if (!frame_last) begin
+                x_cnt <= 10'd0;
+                y_cnt <= y_cnt + 9'd1;
+                px_q4_28 <= cx_q4_28;
+                py_q4_28 <= py_q4_28 + step;
+                state <= ROW_SETUP;
+              end else begin
+                state <= IDLE;
+              end
+            end
+          end
+          default: ;
+        endcase
       end
     end
   end
 
   // Dropping the low 16 fractional bits converts Q4.28 to signed Q4.12
   // (rounding toward minus infinity).
-  wire signed [15:0] cx = cx_q4_28[31:16];
-  wire signed [15:0] cy = cy_q4_28[31:16];
+  wire signed [15:0] px = px_q4_28[31:16];
+  wire signed [15:0] py = py_q4_28[31:16];
   wire [7:0] iteration_count;
   wire escaped;
-  wire core_busy;
-  wire core_done;
-
-  // Free-running: start a new point whenever the core is idle. Each point takes
-  // 1 load cycle + 2 * max_iteration iteration cycles (2 cycles per iteration).
-  wire core_start = !core_busy;
 
   mandelbrot_core #(.max_iteration(max_iteration)) core (
     .clk(clk),
     .rst_n(rst_n),
     .start(core_start),
-    .cx(cx),
-    .cy(cy),
+    .cx(px),
+    .cy(py),
     .busy(core_busy),
     .done(core_done),
     .iteration_count(iteration_count),

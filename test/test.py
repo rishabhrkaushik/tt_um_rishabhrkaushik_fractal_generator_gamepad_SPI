@@ -12,14 +12,24 @@ Q_SCALE = 1 << 12
 # Coordinate step, signed Q4.28: round(0.0025 * 2^28).
 STEP = 671089
 
-# The free-running top level spends 1 load cycle plus 2 * MAX_ITERATION
-# iteration cycles per point (the core takes 2 cycles per iteration). Once the
-# coordinate registers change, the core latches the new value on its next load
-# (at most CYCLES_PER_RESULT edges later) and the result register updates
-# CYCLES_PER_RESULT edges after that.
+# Each pixel takes 1 load cycle plus 2 * MAX_ITERATION iteration cycles (the
+# core takes 2 cycles per iteration).
 CYCLES_PER_RESULT = 2 * MAX_ITERATION + 1
 # A few extra edges cover the gamepad synchronizer and press detection.
 RESULT_LATENCY = 2 * CYCLES_PER_RESULT + 8
+
+# Frame size after reset, in pixels.
+WIDTH = 800
+HEIGHT = 480
+# Cycles from starting the last pixel of a row to starting the first pixel of
+# the next: width / 2 setup steps, the cycle that ends ROW_SETUP, and the cycle
+# the core is started.
+ROW_SETUP_CYCLES = WIDTH // 2 + 2
+# Rising edges from the end of the GamepadPmod.send() that presses Start
+# (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
+# uo_out: synchronizer + press detection, the first ROW_SETUP
+# (ROW_SETUP_CYCLES), then one core run (CYCLES_PER_RESULT).
+FIRST_RESULT_EDGES = 435  # Checked in RTL by test_frame_timing.
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -348,53 +358,210 @@ async def test_coordinate_stepping(dut):
     check_coordinates(dut, 0, 0)
 
 
+def frame_pixels(cx_q4_28, cy_q4_28, width=WIDTH, height=HEIGHT):
+    """Q4.28 coordinates of every pixel of a frame, in scan order."""
+    x0 = cx_q4_28 - (width // 2) * STEP
+    y0 = cy_q4_28 - (height // 2) * STEP
+    return [(wrap32(x0 + col * STEP), wrap32(y0 + row * STEP))
+            for row in range(height) for col in range(width)]
+
+
+def core_input(q4_28):
+    """Signed Q4.12 value the core receives for a Q4.28 coordinate."""
+    return q4_28 >> 16
+
+
+async def move_to(pad, cx, cy, dx, dy):
+    """Press right/left dx times and up/down dy times; return new (cx, cy)."""
+    if dx:
+        await pad.press("right" if dx > 0 else "left", times=abs(dx))
+    if dy:
+        await pad.press("up" if dy > 0 else "down", times=abs(dy))
+    return cx + dx * STEP, cy + dy * STEP
+
+
+class PixelMonitor:
+    """Records the coordinates of every pixel the top level starts (RTL)."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.started = []  # (cx, cy) Q4.12 inputs latched by the core.
+        self.results = []  # uo_out value after each finished pixel.
+        self._task = cocotb.start_soon(self._run())
+
+    async def _run(self):
+        top = self.dut.user_project
+        result_pending = False
+        while True:
+            await FallingEdge(self.dut.clk)
+            if result_pending:  # result was loaded on this rising edge.
+                self.results.append(int(self.dut.uo_out.value))
+                result_pending = False
+            if int(top.core_start.value):
+                self.started.append((signed_value(top.px, 16),
+                                     signed_value(top.py, 16)))
+            if int(top.core_done.value):
+                result_pending = True
+
+    def stop(self):
+        self._task.cancel()
+
+
+def set_frame_size(dut, width, height):
+    dut.user_project.width.value = width
+    dut.user_project.height.value = height
+
+
 @cocotb.test()
-async def test_gamepad_to_pixel(dut):
-    """Move around the plane with the gamepad and check the output pixel."""
+async def test_frame_scan(dut):
+    """A Start press renders one small frame in scan order, then stops (RTL)."""
+    if not is_rtl(dut):
+        return
     await start_and_reset(dut)
     pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
-    cx = cy = 0
+    width, height = 6, 4
+    set_frame_size(dut, width, height)
+    monitor = PixelMonitor(dut)
 
-    # (button, presses, expected pixel at the resulting coordinate)
-    moves = [
-        ("right", 200, 5),   # 0.5 + 0i
-        ("left", 300, 0),    # -0.25 + 0i (bounded)
-        ("up", 400, 6),      # -0.25 + 1.0i
-        ("left", 200, 3),    # -0.75 + 1.0i
-        ("down", 300, 13),   # -0.75 + 0.25i
-        ("down", 400, 4),    # -0.75 - 0.75i
-    ]
-    previous = 0
-    for button, count, pixel in moves:
-        await pad.press(button, times=count)
-        if button == "right":
-            cx += count * STEP
-        elif button == "left":
-            cx -= count * STEP
-        elif button == "up":
-            cy += count * STEP
-        else:
-            cy -= count * STEP
-        check_coordinates(dut, cx, cy)
+    # Nothing is rendered until Start is pressed, even after moving.
+    cx, cy = await move_to(pad, 0, 0, -200, 300)  # centre -0.5 + 0.75i
+    await ClockCycles(dut.clk, 3 * CYCLES_PER_RESULT)
+    assert monitor.started == []
 
-        expected = expected_pixel(cx, cy)
-        assert expected == pixel, (cx, cy, expected)
-        await rising_then_settle(dut, RESULT_LATENCY)
+    await pad.press("start")
+    pixels = frame_pixels(cx, cy, width, height)
+    frame_cycles = (height * (width // 2 + 1)
+                    + len(pixels) * CYCLES_PER_RESULT)
+    await ClockCycles(dut.clk, frame_cycles + RESULT_LATENCY)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+    assert monitor.results == [expected_pixel(x, y) for x, y in pixels]
+    assert int(dut.user_project.core_busy.value) == 0
+
+    # The scan stays stopped after the frame.
+    await ClockCycles(dut.clk, 3 * CYCLES_PER_RESULT)
+    assert len(monitor.started) == len(pixels)
+
+    # Start again renders the same frame again.
+    monitor.started.clear()
+    monitor.results.clear()
+    await pad.press("start")
+    await ClockCycles(dut.clk, frame_cycles + RESULT_LATENCY)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+    monitor.stop()
+
+
+@cocotb.test()
+async def test_frame_move_and_restart(dut):
+    """Moving cx/cy stops the scan; Start renders the new centre (RTL)."""
+    if not is_rtl(dut):
+        return
+    await start_and_reset(dut)
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+    width, height = 8, 4
+    set_frame_size(dut, width, height)
+    monitor = PixelMonitor(dut)
+    cx, cy = await move_to(pad, 0, 0, 100, -40)
+
+    # A move part way through the frame stops it; no further pixels start.
+    await pad.send({"start"})
+    await ClockCycles(dut.clk, width // 2 + 1 + 5 * CYCLES_PER_RESULT)
+    await pad.send({"start", "right"})  # Start still held: only a move.
+    await pad.send(())
+    stopped_at = len(monitor.started)
+    assert 0 < stopped_at < width * height
+    old = [(core_input(x), core_input(y))
+           for x, y in frame_pixels(cx, cy, width, height)]
+    assert monitor.started == old[:stopped_at]
+    await ClockCycles(dut.clk, 5 * CYCLES_PER_RESULT)
+    assert len(monitor.started) == stopped_at
+    cx += STEP
+    check_coordinates(dut, cx, cy)
+
+    # Start renders the whole frame around the new centre from the start.
+    monitor.started.clear()
+    await pad.press("start")
+    pixels = frame_pixels(cx, cy, width, height)
+    await ClockCycles(dut.clk, height * (width // 2 + 1)
+                      + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+
+    # Start part way through a frame restarts it.
+    monitor.started.clear()
+    await pad.press("start")
+    await ClockCycles(dut.clk, width // 2 + 1 + 10 * CYCLES_PER_RESULT)
+    await pad.press("start")
+    await ClockCycles(dut.clk, height * (width // 2 + 1)
+                      + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
+    expected = [(core_input(x), core_input(y)) for x, y in pixels]
+    # A partial frame, then the whole frame from its first pixel.
+    first_part = len(monitor.started) - len(expected)
+    assert 10 <= first_part < len(expected)
+    assert monitor.started[first_part:] == expected
+    assert monitor.started[:first_part] == expected[:first_part]
+
+    # Start and a move in the same report render around the moved centre.
+    monitor.started.clear()
+    await pad.send({"start", "up"})
+    await pad.send(())
+    cy += STEP
+    check_coordinates(dut, cx, cy)
+    pixels = frame_pixels(cx, cy, width, height)
+    await ClockCycles(dut.clk, height * (width // 2 + 1)
+                      + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+    monitor.stop()
+
+
+@cocotb.test()
+async def test_frame_timing(dut):
+    """Full-size frame: check uo_out over the first row and a bit more.
+
+    Uses only the pins, so it also runs at gate level.
+    """
+    await start_and_reset(dut)
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+    if is_rtl(dut):
+        assert int(dut.user_project.width.value) == WIDTH
+        assert int(dut.user_project.height.value) == HEIGHT
+    # Centre -0.5 + 0.5i: the frame spans -1.5..0.4975 and -0.1..1.0975.
+    cx, cy = await move_to(pad, 0, 0, -200, 200)
+    check_coordinates(dut, cx, cy)
+    pixels = frame_pixels(cx, cy)
+    # The first row and the first pixels of the second row.
+    count = WIDTH + 20
+    expected = [expected_pixel(x, y) for x, y in pixels[:count]]
+    assert len(set(expected)) > 5  # The row is not flat.
+
+    await pad.send({"start"})
+    edges = 0
+    if is_rtl(dut):
+        # Check FIRST_RESULT_EDGES: done pulses one edge before uo_out loads.
+        while not int(dut.user_project.core_done.value):
+            await rising_then_settle(dut)
+            edges += 1
+        await rising_then_settle(dut)
+        edges += 1
+        assert edges == FIRST_RESULT_EDGES
+        assert int(dut.uo_out.value) == expected[0]
+    # Sample each result in the middle of the CYCLES_PER_RESULT edges it is
+    # held for. The second row starts after another ROW_SETUP.
+    for index in range(count):
+        target = FIRST_RESULT_EDGES + index * CYCLES_PER_RESULT
+        if index >= WIDTH:
+            # ROW_SETUP starts when the last pixel of the row starts and
+            # overlaps its core run.
+            target += ROW_SETUP_CYCLES - CYCLES_PER_RESULT
+        target += CYCLES_PER_RESULT // 2
+        await rising_then_settle(dut, target - edges)
+        edges = target
         actual = int(dut.uo_out.value)
-        dut._log.info("c = %.6f + %.6fi: pixel %d (expected %d, previous %d)",
-                      cx / (1 << 28), cy / (1 << 28), actual, expected,
-                      previous)
-        assert actual == expected, (cx, cy)
+        assert actual == expected[index], (index, actual, expected[index])
         assert int(dut.uio_oe.value) == 0
-        previous = expected
-
-    # Reset returns to 0 + 0i, which is bounded (black).
-    dut.rst_n.value = 0
-    await rising_then_settle(dut)
-    dut.rst_n.value = 1
-    check_coordinates(dut, 0, 0)
-    await rising_then_settle(dut, RESULT_LATENCY)
-    assert int(dut.uo_out.value) == 0
+    await pad.send(())
 
 
 @cocotb.test()
