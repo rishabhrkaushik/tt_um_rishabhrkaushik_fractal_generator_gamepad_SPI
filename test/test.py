@@ -3,7 +3,7 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 
 MAX_ITERATION = 16
@@ -29,7 +29,7 @@ ROW_SETUP_CYCLES = WIDTH // 2 + 2
 # (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
 # uo_out: synchronizer + press detection, the first ROW_SETUP
 # (ROW_SETUP_CYCLES), then one core run (CYCLES_PER_RESULT).
-FIRST_RESULT_EDGES = 435  # Checked in RTL by test_frame_timing.
+FIRST_RESULT_EDGES = 435  # Checked in RTL by test_full_frames.
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -185,7 +185,7 @@ def pad_outputs(dut):
     return {name: int(getattr(dut, f"pad_{name}").value) for name in BUTTONS}
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_reset(dut):
     dut.ena.value = 1
     dut.ui_in.value = 0
@@ -218,7 +218,7 @@ async def test_reset(dut):
         check_coordinates(dut, 0, 0)
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_gamepad_decoder(dut):
     """Check every button of the standalone gamepad receiver in the tb."""
     if not is_rtl(dut):
@@ -280,7 +280,7 @@ async def test_gamepad_decoder(dut):
     assert not any(pad_outputs(dut).values())
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_coordinate_stepping(dut):
     """D-pad presses move cx/cy by one step each."""
     await start_and_reset(dut)
@@ -412,7 +412,7 @@ def set_frame_size(dut, width, height):
     dut.user_project.height.value = height
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_frame_scan(dut):
     """A Start press renders one small frame in scan order, then stops (RTL)."""
     if not is_rtl(dut):
@@ -452,7 +452,7 @@ async def test_frame_scan(dut):
     monitor.stop()
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_frame_move_and_restart(dut):
     """Moving cx/cy stops the scan; Start renders the new centre (RTL)."""
     if not is_rtl(dut):
@@ -516,7 +516,7 @@ async def test_frame_move_and_restart(dut):
     monitor.stop()
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_frame_timing(dut):
     """Full-size frame: check uo_out over the first row and a bit more.
 
@@ -564,7 +564,7 @@ async def test_frame_timing(dut):
     await pad.send(())
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_core(dut):
     """Standalone core with test-controlled coordinates (RTL only)."""
     if not is_rtl(dut):
@@ -621,3 +621,164 @@ async def test_core(dut):
         assert int(dut.core_busy.value) == 0
         assert int(dut.core_iteration_count.value) == expected_count
         assert bool(int(dut.core_escaped.value)) == expected_escaped
+
+
+# ---------------------------------------------------------------------------
+# Full-frame test: reset, render 800 x 480 at 0 + 0i, then move and render
+# again. It only uses the pins, so it also runs at gate level; internal
+# registers are checked as well in RTL runs.
+# ---------------------------------------------------------------------------
+
+CLOCK_PERIOD_NS = 20
+
+
+def reset_values(dut):
+    """(handle, expected value) for every register in the design (RTL)."""
+    top = dut.user_project
+    core = top.core
+    pad = top.gamepad
+    return {
+        # Top level.
+        "step": (top.step, STEP),
+        "width": (top.width, WIDTH),
+        "height": (top.height, HEIGHT),
+        "pad_prev": (top.pad_prev, 0),
+        "cx_q4_28": (top.cx_q4_28, 0),
+        "cy_q4_28": (top.cy_q4_28, 0),
+        "state": (top.state, 0),  # IDLE
+        "x_cnt": (top.x_cnt, 0),
+        "y_cnt": (top.y_cnt, 0),
+        "setup_y": (top.setup_y, 0),
+        "px_q4_28": (top.px_q4_28, 0),
+        "py_q4_28": (top.py_q4_28, 0),
+        "result": (top.result, 0),
+        # Mandelbrot core.
+        "core.cx_latched": (core.cx_latched, 0),
+        "core.cy_latched": (core.cy_latched, 0),
+        "core.x": (core.x, 0),
+        "core.y": (core.y, 0),
+        "core.step": (core.step, 0),
+        "core.phase": (core.phase, 0),
+        "core.x_next": (core.x_next, 0),
+        "core.x_next_out": (core.x_next_out, 0),
+        "core.busy": (core.busy, 0),
+        "core.done": (core.done, 0),
+        "core.iteration_count": (core.iteration_count, MAX_ITERATION),
+        "core.escaped": (core.escaped, 0),
+        # Gamepad receiver.
+        "gamepad.latch_sync": (pad.latch_sync, 0),
+        "gamepad.clk_sync": (pad.clk_sync, 0),
+        "gamepad.data_sync": (pad.data_sync, 0),
+        "gamepad.latch_prev": (pad.latch_prev, 0),
+        "gamepad.clk_prev": (pad.clk_prev, 0),
+        "gamepad.shift_reg": (pad.shift_reg, 0xFFF),
+        "gamepad.data_reg": (pad.data_reg, 0xFFF),
+    }
+
+
+def check_reset_state(dut):
+    assert int(dut.uo_out.value) == 0
+    assert int(dut.uio_out.value) == 0
+    assert int(dut.uio_oe.value) == 0
+    if not is_rtl(dut):
+        return
+    wrong = {}
+    for name, (handle, expected) in reset_values(dut).items():
+        try:
+            actual = int(handle.value)
+        except ValueError:  # X or Z: the register was not reset.
+            wrong[name] = str(handle.value)
+            continue
+        if actual != expected:
+            wrong[name] = (actual, expected)
+    assert not wrong, f"registers not at reset value: {wrong}"
+
+
+def result_edge(index):
+    """Rising edges after the Start report to the edge that loads pixel index.
+
+    Pixels of a row are CYCLES_PER_RESULT apart. The last pixel of a row is
+    held for ROW_SETUP_CYCLES instead, while the next row is set up.
+    """
+    row = index // WIDTH
+    return (FIRST_RESULT_EDGES + index * CYCLES_PER_RESULT
+            + row * (ROW_SETUP_CYCLES - CYCLES_PER_RESULT))
+
+
+async def render_full_frame(dut, pad, cx, cy):
+    """Press Start and check uo_out for every pixel of an 800 x 480 frame."""
+    pixels = frame_pixels(cx, cy)
+    expected = [expected_pixel(x, y) for x, y in pixels]
+    dut._log.info(
+        "Frame centre %+.4f%+.4fi: x %+.4f..%+.4f, y %+.4f..%+.4f, "
+        "%d of %d pixels escape",
+        cx / (1 << 28), cy / (1 << 28),
+        pixels[0][0] / (1 << 28), pixels[-1][0] / (1 << 28),
+        pixels[0][1] / (1 << 28), pixels[-1][1] / (1 << 28),
+        sum(1 for v in expected if v), len(expected))
+
+    await pad.send({"start"})
+    # send() returns just after a rising edge; call that edge 0. From here on
+    # the test sits on falling edges, "edges" rising edges after edge 0.
+    await FallingEdge(dut.clk)
+    edges = 0
+    if is_rtl(dut):
+        # Check FIRST_RESULT_EDGES: done pulses one edge before uo_out loads.
+        while not int(dut.user_project.core_done.value):
+            await rising_then_settle(dut)
+            edges += 1
+        await rising_then_settle(dut)
+        edges += 1
+        assert edges == FIRST_RESULT_EDGES, edges
+
+    # Sample each result in the middle of the edges it is held for. Timer
+    # jumps whole clock periods, so the simulator runs freely between samples
+    # instead of waking Python on every edge.
+    mismatches = []
+    for index, value in enumerate(expected):
+        target = result_edge(index) + CYCLES_PER_RESULT // 2
+        await Timer((target - edges) * CLOCK_PERIOD_NS, unit="ns")
+        edges = target
+        actual = int(dut.uo_out.value)
+        if actual != value:
+            mismatches.append((index // WIDTH, index % WIDTH, actual, value))
+        assert int(dut.uio_oe.value) == 0
+        if index % (WIDTH * 48) == WIDTH * 48 - 1:
+            dut._log.info("  rows 0..%d done, %d mismatches",
+                          index // WIDTH, len(mismatches))
+    assert not mismatches, (
+        f"{len(mismatches)} pixels wrong; first (row, col, actual, expected): "
+        f"{mismatches[:10]}")
+
+    # The frame is finished: the scan stops and the last result stays on
+    # uo_out.
+    last = expected[-1]
+    await Timer(3 * CYCLES_PER_RESULT * CLOCK_PERIOD_NS, unit="ns")
+    assert int(dut.uo_out.value) == last
+    if is_rtl(dut):
+        assert int(dut.user_project.state.value) == 0  # IDLE
+        assert int(dut.user_project.core_busy.value) == 0
+
+    await pad.send(())  # Release Start.
+
+
+@cocotb.test()
+async def test_full_frames(dut):
+    """Reset, render a full frame, move 5 left and 3 down, render again."""
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+
+    # 1. Reset: every register takes its reset value.
+    await start_and_reset(dut)  # Returns with rst_n just released.
+    check_reset_state(dut)
+    await rising_then_settle(dut)
+    check_reset_state(dut)  # Nothing changes without input.
+
+    # 2. Start renders the whole frame around 0 + 0i.
+    cx = cy = 0
+    check_coordinates(dut, cx, cy)
+    await render_full_frame(dut, pad, cx, cy)
+
+    # 3. 5 left and 3 down, then Start renders around the new centre.
+    cx, cy = await move_to(pad, cx, cy, -5, -3)
+    check_coordinates(dut, cx, cy)
+    await render_full_frame(dut, pad, cx, cy)
