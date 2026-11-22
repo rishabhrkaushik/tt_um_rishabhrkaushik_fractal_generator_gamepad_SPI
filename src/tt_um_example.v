@@ -87,7 +87,7 @@ module tt_um_example (
   // The left edge of a row is reached without a multiplier: px is loaded with
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
   // cycles). Before the first row py is moved down by height/2 steps in the
-  // same way, in parallel. Each pixel then takes one core run (33 cycles).
+  // same way, in parallel. Each pixel then takes one core run (65 cycles).
   localparam [1:0] IDLE      = 2'd0;
   localparam [1:0] ROW_SETUP = 2'd1;
   localparam [1:0] RENDER    = 2'd2;
@@ -106,7 +106,7 @@ module tt_um_example (
   wire core_busy;
   wire core_done;
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
-  // takes 1 load cycle + 2 * max_iteration iteration cycles.
+  // takes 1 load cycle + 4 * max_iteration iteration cycles.
   wire core_start = state == RENDER && !core_busy;
 
   always @(posedge clk) begin

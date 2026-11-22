@@ -2,16 +2,15 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// Sequential escape calculation: one iteration every two clock cycles, using
-// a single shared multiplier.
+// Sequential escape calculation: one iteration every four clock cycles, using
+// a single shared squarer (no multiplier).
 // Coordinates are signed Q4.12 values.
 //
 // Protocol:
 //   - While busy is low, a high start on a rising edge latches cx/cy and
 //     begins a new point. start is ignored while busy is high.
-//   - The core then runs exactly 2 * max_iteration cycles (it does not stop
-//     early; after escaping, the state is frozen as in the original unrolled
-//     loop).
+//   - The core then runs exactly 4 * max_iteration cycles (it does not stop
+//     early; after escaping, the remaining iterations are ignored).
 //   - done pulses high for one cycle when iteration_count/escaped are final.
 //     They stay stable until the next start.
 //   - max_iteration must be 1..255 (iteration_count and the step counter are
@@ -35,48 +34,79 @@ module mandelbrot_core #(
   reg signed [15:0] x;
   reg signed [15:0] y;
   reg [7:0] step;  // Iteration number being computed (1-based).
-  // Phase 0 computes the new x, phase 1 the new y. x and y are updated at the
-  // end of phase 1, so both phases see the same z.
-  reg phase;
-  reg signed [15:0] x_next;  // New x computed in phase 0.
-  reg x_next_out;            // New x fails the escape test.
+  reg [1:0] phase;
+  reg [28:0] acc;    // Holds a square, or the new y between phases 1 and 2.
+  reg y_next_out;    // New y fails the escape test.
 
-  // Shared datapath: one multiply, add, rescale and range check.
-  //   phase 0: (x + y) * (x - y) + cx = x^2 - y^2 + cx
-  //   phase 1: (2x) * y + cy          = 2xy + cy
-  // x and y only ever hold values with |v| <= 2.0 (8192), because a point that
-  // fails the escape test freezes its state. So x + y, x - y and 2x stay
-  // within +/-16384 and fit in 16 bits.
-  reg signed [15:0] mul_a;
-  reg signed [15:0] mul_b;
-  reg signed [15:0] c_sel;
-  reg signed [31:0] product;
-  reg signed [31:0] c_scaled;
-  reg signed [31:0] next_v;
-  reg next_v_out;
-  reg step_escaped;
+  // Each iteration squares four values with one squarer:
+  //   phase 0: acc = (x + y)^2
+  //   phase 1: (x + y)^2 - (x - y)^2 = 4xy -> new y = 4xy / 2^13 + cy.
+  //            The new y is parked in acc.
+  //   phase 2: acc = y^2; y takes the new y (y^2 still sees the old y).
+  //   phase 3: x^2 - y^2                    -> new x = (x^2 - y^2) / 2^12 + cx.
+  // All squares are exact (no truncation), so the results are bit-identical
+  // to the multiplier form (x + y) * (x - y) and (2x) * y with the same
+  // rounding toward minus infinity.
+  //
+  // Ranges: before a point escapes, |x|, |y| <= 2.0 (8192), because an
+  // iteration whose new x or y fails the escape test ends the point. So
+  // |x +/- y| <= 16384 (15-bit magnitude), squares are <= 2^28 (29 bits) and
+  // their differences fit in 30 signed bits. After escaping, x and y may
+  // overflow, but those iterations no longer affect the result.
 
+  // Squarer operand: x + y, x - y, y or x, from one adder.
+  //   x - y = x + ~y + 1. The carry-in rides on an extra LSB.
+  wire signed [15:0] sq_a = (phase == 2'd2) ? 16'sd0 : x;
+  wire signed [15:0] sq_b = (phase == 2'd3) ? 16'sd0 :
+                            (phase == 2'd1) ? ~y : y;
+  wire sq_cin = (phase == 2'd1);
+  wire [16:0] sq_sum = {sq_a, 1'b1} + {sq_b, sq_cin};
+  wire signed [15:0] sq_in = sq_sum[16:1];
+  wire [15:0] sq_abs = sq_in[15] ? 16'd0 - sq_in : sq_in;
+  wire [14:0] m = sq_abs[14:0];
+
+  // Squarer: m^2 = sum_i m[i] * 4^i + sum_{i<j} m[i] * m[j] * 2^(i+j+1).
+  // Folding the symmetric partial products leaves one row per bit:
+  //   row i = m[i] * ({m >> (i + 1), 2'b01} << 2i)
+  // which is about half the partial products of a 15x15 multiplier.
+  reg [28:0] sq;
+  reg [28:0] sq_row;
+  integer i;
   always @* begin
-    if (!phase) begin
-      mul_a = x + y;
-      mul_b = x - y;
-      c_sel = cx_latched;
-    end else begin
-      mul_a = x <<< 1;
-      mul_b = y;
-      c_sel = cy_latched;
+    sq = 29'd0;
+    for (i = 0; i < 15; i = i + 1) begin
+      sq_row = {12'd0, m >> (i + 1), 2'b01} & {29{m[i]}};
+      sq = sq + (sq_row << (2 * i));
     end
+  end
 
-    product = $signed(mul_a) * $signed(mul_b);
-    c_scaled = {{16{c_sel[15]}}, c_sel} <<< 12;
-    next_v = (product + c_scaled) >>> 12;
+  // One subtractor: e = acc - sq - 1 + cin.
+  //   phase 1 (cin = 1): e = acc - sq            = 4xy
+  //   phase 3 (cin = 0): e = acc - sq - 1, and ~e = sq - acc = x^2 - y^2
+  // Inverting the result avoids swapping the operands.
+  wire diff_cin = (phase == 2'd1);
+  wire [30:0] diff_sum = {1'b0, acc, 1'b1} + {1'b1, ~sq, diff_cin};
+  wire [29:0] e = diff_sum[30:1];
 
-    // Escape test: |x| > 2 or |y| > 2 (a box around the radius-2 circle).
-    // There is no separate |z|^2 > 4 check. Any point outside the circle
-    // still escapes, so the set is the same; some points just escape a little
-    // later. Check before narrowing: an escaped result can exceed Q4.12 range.
-    next_v_out = next_v > 32'sd8192 || next_v < -32'sd8192;
-    step_escaped = x_next_out || next_v_out;
+  // Rescale (floor division) and add c. Only meaningful in phases 1 and 3.
+  // 18 bits hold any pre-escape result: |4xy / 2^13| <= 32768 and
+  // |(x^2 - y^2) / 2^12| <= 16384, plus |c| <= 32768.
+  wire signed [17:0] scaled = phase[1] ? ~e[29:12] : {e[29], e[29:13]};
+  wire signed [15:0] c_sel = phase[1] ? cx_latched : cy_latched;
+  wire signed [17:0] c_ext = {{2{c_sel[15]}}, c_sel};
+  wire signed [17:0] next_v = scaled + c_ext;
+
+  // Escape test: |x| > 2 or |y| > 2 (a box around the radius-2 circle).
+  // There is no separate |z|^2 > 4 check. Any point outside the circle
+  // still escapes, so the set is the same; some points just escape a little
+  // later. Check before narrowing: an escaped result can exceed Q4.12 range.
+  wire next_v_out = next_v > 18'sd8192 || next_v < -18'sd8192;
+
+  // acc needs no reset: it is loaded every cycle and only read in phases 1
+  // and 3, after phase 0/2 of the same iteration has written it.
+  always @(posedge clk) begin
+    acc <= sq;
+    if (phase == 2'd1) acc[15:0] <= next_v[15:0];
   end
 
   always @(posedge clk) begin
@@ -86,9 +116,8 @@ module mandelbrot_core #(
       x <= 16'sd0;
       y <= 16'sd0;
       step <= 8'd0;
-      phase <= 1'b0;
-      x_next <= 16'sd0;
-      x_next_out <= 1'b0;
+      phase <= 2'd0;
+      y_next_out <= 1'b0;
       busy <= 1'b0;
       done <= 1'b0;
       iteration_count <= max_iteration[7:0];
@@ -103,34 +132,34 @@ module mandelbrot_core #(
           x <= 16'sd0;
           y <= 16'sd0;
           step <= 8'd1;
-          phase <= 1'b0;
+          phase <= 2'd0;
           busy <= 1'b1;
           // A point that stays bounded has reached the maximum iteration count.
           iteration_count <= max_iteration[7:0];
           escaped <= 1'b0;
         end
-      end else if (!phase) begin
-        x_next <= next_v[15:0];
-        x_next_out <= next_v_out;
-        phase <= 1'b1;
       end else begin
-        phase <= 1'b0;
-        if (!escaped) begin
-          if (step_escaped) begin
-            iteration_count <= step;
-            escaped <= 1'b1;
-          end else begin
-            x <= x_next;
-            y <= next_v[15:0];
-          end
-        end
+        phase <= phase + 2'd1;
 
-        if (step == max_iteration[7:0]) begin
-          busy <= 1'b0;
-          done <= 1'b1;
-        end else begin
-          step <= step + 8'd1;
-        end
+        case (phase)
+          2'd1: y_next_out <= next_v_out;
+          2'd2: y <= acc[15:0];
+          2'd3: begin
+            x <= next_v[15:0];
+            if (!escaped && (y_next_out || next_v_out)) begin
+              iteration_count <= step;
+              escaped <= 1'b1;
+            end
+
+            if (step == max_iteration[7:0]) begin
+              busy <= 1'b0;
+              done <= 1'b1;
+            end else begin
+              step <= step + 8'd1;
+            end
+          end
+          default: ;
+        endcase
       end
     end
   end
