@@ -1,0 +1,14 @@
+# Python packages for test_stream.py and view_frames.py (Python 3.12).
+#   pip install -r test/test_stream/requirements.txt
+#
+# Not installed by pip:
+#   - Icarus Verilog (iverilog), the simulator test/Makefile uses.
+#   - Tkinter, for the viewer's window (matplotlib TkAgg backend):
+#     sudo apt install python3-tk
+
+# test_stream.py: cocotb simulation and saving the frames.
+cocotb==2.1.0
+numpy==1.26.4
+
+# view_frames.py: plotting the frames.
+matplotlib==3.10.6
