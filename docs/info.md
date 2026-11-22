@@ -16,12 +16,14 @@ Pmod on `ui_in[6:4]`, and Start renders the frame.
 
 The centre is held internally as two signed Q4.28 values and starts at 0 + 0i
 after reset. Each press of Up or Down adds or subtracts `step` from cy; each
-press of Right or Left does the same for cx. `step` is 671089 in Q4.28,
-approximately 0.0025, and is also the distance between neighbouring pixels, so
-one press moves the image by one pixel. A press is counted when a button
-changes from released to pressed, so holding a button acts only once. Opposite
-directions pressed in the same report cancel out, other buttons are ignored,
-and the coordinates wrap around at +/-8.
+press of Right or Left does the same for cx. `step` is 134218 in Q4.28
+(approximately 0.0005) after reset, and is also the distance between
+neighbouring pixels, so one press moves the image by one pixel. X halves `step`
+(zoom in) and B doubles it (zoom out); halving rounds down, and a press that
+would take `step` below 1 or above 2^30 does nothing. A press is counted when a
+button changes from released to pressed, so holding a button acts only once.
+Opposite directions, or X and B, pressed in the same report cancel out, other
+buttons are ignored, and the coordinates wrap around at +/-8.
 
 The gamepad receiver (`src/gamepad_pmod.v`) synchronizes the Pmod's latch,
 clock and data signals to `clk` and shifts in the serial report. It keeps the
@@ -33,9 +35,9 @@ Pressing Start scans a frame of `width` x `height` pixels (registers set to
 800 and 480 at reset) row by row: x runs from cx - 400 * step to
 cx + 399 * step along a row, and y from cy - 240 * step for the first row to
 cy + 239 * step for the last. When the frame is finished, or a D-pad press
-moves the centre, the scan stops and waits for the next Start press. Start
-during a frame restarts it; Start and a D-pad press in the same report render
-around the moved centre. The left edge of each row is found without a
+moves the centre, or X/B changes `step`, the scan stops and waits for the next
+Start press. Start during a frame restarts it; Start and a D-pad or X/B press
+in the same report render with the moved centre or new step. The left edge of each row is found without a
 multiplier by subtracting `step` from cx 400 times, which takes 402 cycles per
 row and overlaps the last pixel of the previous row.
 
@@ -58,8 +60,9 @@ inputs (`uio_oe` is zero).
 Connect the Gamepad Pmod to the input Pmod header with a controller in port 1,
 and run the design at its 2 MHz clock. After reset `uo_out` is 0 and nothing is
 rendered. Press Start: after 435 clock cycles `uo_out` shows the first pixel,
-at (-1.0, -0.6), and then a new pixel every 33 cycles. Move the centre with the
-D-pad and press Start again to render the new view.
+at (-0.2, -0.12), and then a new pixel every 33 cycles. Move the centre with the
+D-pad, zoom with X (in) and B (out), and press Start again to render the new
+view.
 
 ## External hardware
 

@@ -25,6 +25,8 @@ module tt_um_example (
   wire pad_down;
   wire pad_left;
   wire pad_right;
+  wire pad_x;
+  wire pad_b;
 
   gamepad_pmod_single gamepad (
     .clk(clk),
@@ -32,7 +34,7 @@ module tt_um_example (
     .pmod_latch(ui_in[4]),
     .pmod_clk(ui_in[5]),
     .pmod_data(ui_in[6]),
-    .b(),
+    .b(pad_b),
     .y(),
     .select(),
     .start(pad_start),
@@ -41,7 +43,7 @@ module tt_um_example (
     .left(pad_left),
     .right(pad_right),
     .a(),
-    .x(),
+    .x(pad_x),
     .l(),
     .r(),
     .is_present()
@@ -50,16 +52,27 @@ module tt_um_example (
   // A press is a 0 -> 1 change of a button in the latched gamepad report.
   // Holding a button acts once; repeated reports with the button still held
   // do not act again.
-  reg [4:0] pad_prev;  // {start, up, down, left, right} from the previous cycle.
+  reg [6:0] pad_prev;  // {b, x, start, up, down, left, right} from the previous cycle.
+  wire b_pressed     = pad_b     && !pad_prev[6];
+  wire x_pressed     = pad_x     && !pad_prev[5];
   wire start_pressed = pad_start && !pad_prev[4];
   wire up_pressed    = pad_up    && !pad_prev[3];
   wire down_pressed  = pad_down  && !pad_prev[2];
   wire left_pressed  = pad_left  && !pad_prev[1];
   wire right_pressed = pad_right && !pad_prev[0];
 
-  // Coordinate increment, signed Q4.28: round(0.0025 * 2^28). It is both the
-  // distance cx/cy move per D-pad press and the distance between pixels.
+  // Coordinate increment, signed Q4.28, round(0.0005 * 2^28) after reset. It
+  // is both the distance cx/cy move per D-pad press and the distance between
+  // pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
+  // time. It stays within 1 .. 2^30 so it never reaches zero or turns
+  // negative; a press that would leave that range does nothing. X and B in the
+  // same report cancel out.
   reg signed [31:0] step;
+  wire step_halve  = x_pressed && !b_pressed && step[31:1] != 31'd0;
+  wire step_double = b_pressed && !x_pressed && !step[30];
+  wire step_change = step_halve || step_double;
+  wire signed [31:0] step_next = step_halve  ? step >>> 1 :
+                                 step_double ? step <<< 1 : step;
 
   // Frame size in pixels.
   reg [9:0] width;
@@ -81,8 +94,9 @@ module tt_um_example (
   // (cx - width/2 * step, cy - height/2 * step) up to
   // (cx + (width/2 - 1) * step, cy + (height/2 - 1) * step): x increases along
   // a row, y increases from row to row. When the frame is finished, or cx/cy
-  // change, the scan stops and waits for the next Start press. Start during a
-  // frame restarts it.
+  // or step change, the scan stops and waits for the next Start press. Start
+  // during a frame restarts it; Start together with an X/B press renders with
+  // the new step (it is loaded before the first ROW_SETUP cycle).
   //
   // The left edge of a row is reached without a multiplier: px is loaded with
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
@@ -111,10 +125,10 @@ module tt_um_example (
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      step <= 32'sd671089;
+      step <= 32'sd134218;
       width <= 10'd800;
       height <= 9'd480;
-      pad_prev <= 5'b0;
+      pad_prev <= 7'b0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
       state <= IDLE;
@@ -124,7 +138,9 @@ module tt_um_example (
       px_q4_28 <= 32'sd0;
       py_q4_28 <= 32'sd0;
     end else begin
-      pad_prev <= {pad_start, pad_up, pad_down, pad_left, pad_right};
+      pad_prev <= {pad_b, pad_x, pad_start, pad_up, pad_down, pad_left,
+                   pad_right};
+      step <= step_next;
       cx_q4_28 <= cx_next;
       cy_q4_28 <= cy_next;
 
@@ -136,7 +152,7 @@ module tt_um_example (
         y_cnt <= 9'd0;
         setup_y <= 1'b1;
         state <= ROW_SETUP;
-      end else if (move_x || move_y) begin
+      end else if (move_x || move_y || step_change) begin
         state <= IDLE;
       end else begin
         case (state)

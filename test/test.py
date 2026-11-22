@@ -9,12 +9,15 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 MAX_ITERATION = 16
 Q_SCALE = 1 << 12
 
-# Coordinate step, signed Q4.28: round(0.0025 * 2^28).
-STEP = 671089
+# Coordinate step after reset, signed Q4.28: round(0.0005 * 2^28). X halves it
+# and B doubles it, within STEP_MIN..STEP_MAX.
+STEP = 134218
+STEP_MIN = 1
+STEP_MAX = 1 << 30
 
-# Each pixel takes 1 load cycle plus 2 * MAX_ITERATION iteration cycles (the
-# core takes 2 cycles per iteration).
-CYCLES_PER_RESULT = 2 * MAX_ITERATION + 1
+# Each pixel takes 1 load cycle plus 4 * MAX_ITERATION iteration cycles (the
+# core takes 4 cycles per iteration).
+CYCLES_PER_RESULT = 4 * MAX_ITERATION + 1
 # A few extra edges cover the gamepad synchronizer and press detection.
 RESULT_LATENCY = 2 * CYCLES_PER_RESULT + 8
 
@@ -29,7 +32,7 @@ ROW_SETUP_CYCLES = WIDTH // 2 + 2
 # (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
 # uo_out: synchronizer + press detection, the first ROW_SETUP
 # (ROW_SETUP_CYCLES), then one core run (CYCLES_PER_RESULT).
-FIRST_RESULT_EDGES = 435  # Checked in RTL by test_full_frames.
+FIRST_RESULT_EDGES = 467  # Checked in RTL by test_full_frames.
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -358,11 +361,11 @@ async def test_coordinate_stepping(dut):
     check_coordinates(dut, 0, 0)
 
 
-def frame_pixels(cx_q4_28, cy_q4_28, width=WIDTH, height=HEIGHT):
+def frame_pixels(cx_q4_28, cy_q4_28, width=WIDTH, height=HEIGHT, step=STEP):
     """Q4.28 coordinates of every pixel of a frame, in scan order."""
-    x0 = cx_q4_28 - (width // 2) * STEP
-    y0 = cy_q4_28 - (height // 2) * STEP
-    return [(wrap32(x0 + col * STEP), wrap32(y0 + row * STEP))
+    x0 = cx_q4_28 - (width // 2) * step
+    y0 = cy_q4_28 - (height // 2) * step
+    return [(wrap32(x0 + col * step), wrap32(y0 + row * step))
             for row in range(height) for col in range(width)]
 
 
@@ -371,13 +374,13 @@ def core_input(q4_28):
     return q4_28 >> 16
 
 
-async def move_to(pad, cx, cy, dx, dy):
+async def move_to(pad, cx, cy, dx, dy, step=STEP):
     """Press right/left dx times and up/down dy times; return new (cx, cy)."""
     if dx:
         await pad.press("right" if dx > 0 else "left", times=abs(dx))
     if dy:
         await pad.press("up" if dy > 0 else "down", times=abs(dy))
-    return cx + dx * STEP, cy + dy * STEP
+    return cx + dx * step, cy + dy * step
 
 
 class PixelMonitor:
@@ -424,7 +427,7 @@ async def test_frame_scan(dut):
     monitor = PixelMonitor(dut)
 
     # Nothing is rendered until Start is pressed, even after moving.
-    cx, cy = await move_to(pad, 0, 0, -200, 300)  # centre -0.5 + 0.75i
+    cx, cy = await move_to(pad, 0, 0, -200, 300)  # centre -0.1 + 0.15i
     await ClockCycles(dut.clk, 3 * CYCLES_PER_RESULT)
     assert monitor.started == []
 
@@ -527,10 +530,13 @@ async def test_frame_timing(dut):
     if is_rtl(dut):
         assert int(dut.user_project.width.value) == WIDTH
         assert int(dut.user_project.height.value) == HEIGHT
-    # Centre -0.5 + 0.5i: the frame spans -1.5..0.4975 and -0.1..1.0975.
-    cx, cy = await move_to(pad, 0, 0, -200, 200)
+    # Two B presses: step 0.002. Then move to centre -0.4 + 0.4i: the frame
+    # spans -1.2..0.398 and -0.08..0.878.
+    await pad.press("b", times=2)
+    step = STEP * 4
+    cx, cy = await move_to(pad, 0, 0, -200, 200, step)
     check_coordinates(dut, cx, cy)
-    pixels = frame_pixels(cx, cy)
+    pixels = frame_pixels(cx, cy, step=step)
     # The first row and the first pixels of the second row.
     count = WIDTH + 20
     expected = [expected_pixel(x, y) for x, y in pixels[:count]]
@@ -599,9 +605,9 @@ async def test_core(dut):
         dut.core_cx.value = q4_12(-8.0)
         dut.core_cy.value = q4_12(-8.0)
 
-        # Exactly 2 * MAX_ITERATION cycles from start to done, regardless of
+        # Exactly 4 * MAX_ITERATION cycles from start to done, regardless of
         # escape.
-        for _ in range(2 * MAX_ITERATION):
+        for _ in range(4 * MAX_ITERATION):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
             await rising_then_settle(dut)
@@ -621,6 +627,141 @@ async def test_core(dut):
         assert int(dut.core_busy.value) == 0
         assert int(dut.core_iteration_count.value) == expected_count
         assert bool(int(dut.core_escaped.value)) == expected_escaped
+
+
+@cocotb.test()
+async def test_step_zoom(dut):
+    """X halves the step, B doubles it; frames use the new step (RTL)."""
+    if not is_rtl(dut):
+        return
+    await start_and_reset(dut)
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+    top = dut.user_project
+
+    def check_step(expected):
+        actual = signed_value(top.step, 32)
+        assert actual == expected, f"step {actual} != {expected}"
+
+    step = STEP
+    check_step(step)
+
+    # X halves, B doubles, one change per press.
+    await pad.press("x")
+    step //= 2
+    check_step(step)
+    await pad.press("x", times=2)
+    step = step // 2 // 2  # Halving rounds down (67109 -> 33554 -> 16777).
+    check_step(step)
+    await pad.press("b", times=3)
+    step *= 8
+    check_step(step)
+    await pad.press("b")
+    step *= 2
+    check_step(step)
+
+    # Holding a button acts once, even though the Pmod repeats the report.
+    await pad.send({"x"})
+    await pad.send({"x"})
+    await pad.send({"x"})
+    await pad.send(())
+    step //= 2
+    check_step(step)
+
+    # X and B in the same report cancel out.
+    await pad.press("x", "b")
+    check_step(step)
+
+    # D-pad presses move by the current step.
+    cx = cy = 0
+    await pad.press("x")
+    step //= 2
+    cx, cy = await move_to(pad, cx, cy, 3, -2, step)
+    check_coordinates(dut, cx, cy)
+    await pad.press("b")
+    step *= 2
+    cx, cy = await move_to(pad, cx, cy, -1, 1, step)
+    check_coordinates(dut, cx, cy)
+
+    # A move and a step change in the same report: the move uses the old step.
+    await pad.send({"right", "b"})
+    await pad.send(())
+    cx += step
+    step *= 2
+    check_coordinates(dut, cx, cy)
+    check_step(step)
+
+    # Other buttons do not change the step.
+    await pad.press("a", "y", "l", "r", "select")
+    check_step(step)
+
+    # The step never reaches zero or turns negative: presses that would leave
+    # STEP_MIN..STEP_MAX do nothing.
+    for start, button, expected in [
+        (STEP_MIN, "x", STEP_MIN),
+        (STEP_MIN + 1, "x", STEP_MIN),
+        (STEP_MIN, "b", 2 * STEP_MIN),
+        (STEP_MAX, "b", STEP_MAX),
+        (STEP_MAX // 2, "b", STEP_MAX),
+        (STEP_MAX, "x", STEP_MAX // 2),
+        (3, "x", 1),  # Odd steps round down.
+    ]:
+        top.step.value = start
+        await rising_then_settle(dut)
+        await pad.press(button)
+        check_step(expected)
+
+    # Back to the reset step for the frame checks.
+    top.step.value = STEP
+    await rising_then_settle(dut)
+    step = STEP
+
+    width, height = 6, 4
+    set_frame_size(dut, width, height)
+    monitor = PixelMonitor(dut)
+
+    # A step change part way through a frame stops it; no further pixels start.
+    await pad.send({"start"})
+    await ClockCycles(dut.clk, width // 2 + 1 + 5 * CYCLES_PER_RESULT)
+    await pad.send({"start", "x"})  # Start still held: only a step change.
+    await pad.send(())
+    step //= 2
+    check_step(step)
+    stopped_at = len(monitor.started)
+    assert 0 < stopped_at < width * height
+    old = [(core_input(x), core_input(y))
+           for x, y in frame_pixels(cx, cy, width, height, STEP)]
+    assert monitor.started == old[:stopped_at]
+    await ClockCycles(dut.clk, 5 * CYCLES_PER_RESULT)
+    assert len(monitor.started) == stopped_at
+
+    # Start renders the frame with the halved step.
+    frame_cycles = (height * (width // 2 + 1)
+                    + width * height * CYCLES_PER_RESULT + RESULT_LATENCY)
+    monitor.started.clear()
+    await pad.press("start")
+    await ClockCycles(dut.clk, frame_cycles)
+    pixels = frame_pixels(cx, cy, width, height, step)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+
+    # Start and B in the same report render with the doubled step.
+    monitor.started.clear()
+    await pad.send({"start", "b"})
+    await pad.send(())
+    step *= 2
+    check_step(step)
+    await ClockCycles(dut.clk, frame_cycles)
+    pixels = frame_pixels(cx, cy, width, height, step)
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+    monitor.stop()
+
+    # Reset restores the default step.
+    await pad.press("b")
+    dut.rst_n.value = 0
+    await rising_then_settle(dut)
+    dut.rst_n.value = 1
+    check_step(STEP)
 
 
 # ---------------------------------------------------------------------------
@@ -659,8 +800,8 @@ def reset_values(dut):
         "core.y": (core.y, 0),
         "core.step": (core.step, 0),
         "core.phase": (core.phase, 0),
-        "core.x_next": (core.x_next, 0),
-        "core.x_next_out": (core.x_next_out, 0),
+        # core.acc has no reset (loaded every cycle before it is read).
+        "core.y_next_out": (core.y_next_out, 0),
         "core.busy": (core.busy, 0),
         "core.done": (core.done, 0),
         "core.iteration_count": (core.iteration_count, MAX_ITERATION),
