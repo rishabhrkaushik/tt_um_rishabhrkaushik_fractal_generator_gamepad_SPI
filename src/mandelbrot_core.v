@@ -8,21 +8,22 @@
 //
 // Protocol:
 //   - While busy is low, a high start on a rising edge latches cx/cy and
-//     begins a new point. start is ignored while busy is high.
+//     max_iteration and begins a new point. start is ignored while busy is
+//     high.
 //   - The core then runs exactly 4 * max_iteration cycles (it does not stop
-//     early; after escaping, the remaining iterations are ignored).
+//     early; after escaping, the remaining iterations are ignored). Changing
+//     the max_iteration input during a point has no effect on it.
 //   - done pulses high for one cycle when iteration_count/escaped are final.
 //     They stay stable until the next start.
 //   - max_iteration must be 1..255 (iteration_count and the step counter are
 //     8 bits wide).
-module mandelbrot_core #(
-    parameter integer max_iteration = 16
-) (
+module mandelbrot_core (
     input wire clk,
     input wire rst_n,
     input wire start,
     input wire signed [15:0] cx,
     input wire signed [15:0] cy,
+    input wire [7:0] max_iteration,
     output reg busy,
     output reg done,
     output reg [7:0] iteration_count,
@@ -31,6 +32,7 @@ module mandelbrot_core #(
   // Per-point state.
   reg signed [15:0] cx_latched;
   reg signed [15:0] cy_latched;
+  reg [7:0] max_latched;
   reg signed [15:0] x;
   reg signed [15:0] y;
   reg [7:0] step;  // Iteration number being computed (1-based).
@@ -113,6 +115,7 @@ module mandelbrot_core #(
     if (!rst_n) begin
       cx_latched <= 16'sd0;
       cy_latched <= 16'sd0;
+      max_latched <= 8'd0;
       x <= 16'sd0;
       y <= 16'sd0;
       step <= 8'd0;
@@ -120,7 +123,7 @@ module mandelbrot_core #(
       y_next_out <= 1'b0;
       busy <= 1'b0;
       done <= 1'b0;
-      iteration_count <= max_iteration[7:0];
+      iteration_count <= 8'd0;
       escaped <= 1'b0;
     end else begin
       done <= 1'b0;
@@ -129,13 +132,14 @@ module mandelbrot_core #(
         if (start) begin
           cx_latched <= cx;
           cy_latched <= cy;
+          max_latched <= max_iteration;
           x <= 16'sd0;
           y <= 16'sd0;
           step <= 8'd1;
           phase <= 2'd0;
           busy <= 1'b1;
           // A point that stays bounded has reached the maximum iteration count.
-          iteration_count <= max_iteration[7:0];
+          iteration_count <= max_iteration;
           escaped <= 1'b0;
         end
       end else begin
@@ -151,7 +155,7 @@ module mandelbrot_core #(
               escaped <= 1'b1;
             end
 
-            if (step == max_iteration[7:0]) begin
+            if (step == max_latched) begin
               busy <= 1'b0;
               done <= 1'b1;
             end else begin

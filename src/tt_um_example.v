@@ -6,11 +6,7 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// max_iteration is 16 on the chip; the testbench may override it in RTL
-// simulation (1..255).
-module tt_um_example #(
-    parameter integer max_iteration = 16
-) (
+module tt_um_example (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
     input  wire [7:0] uio_in,   // IOs: Input path
@@ -29,6 +25,8 @@ module tt_um_example #(
   wire pad_right;
   wire pad_x;
   wire pad_b;
+  wire pad_a;
+  wire pad_y;
 
   gamepad_pmod_single gamepad (
     .clk(clk),
@@ -37,14 +35,14 @@ module tt_um_example #(
     .pmod_clk(ui_in[5]),
     .pmod_data(ui_in[6]),
     .b(pad_b),
-    .y(),
+    .y(pad_y),
     .select(),
     .start(pad_start),
     .up(pad_up),
     .down(pad_down),
     .left(pad_left),
     .right(pad_right),
-    .a(),
+    .a(pad_a),
     .x(pad_x),
     .l(),
     .r(),
@@ -54,7 +52,10 @@ module tt_um_example #(
   // A press is a 0 -> 1 change of a button in the latched gamepad report.
   // Holding a button acts once; repeated reports with the button still held
   // do not act again.
-  reg [6:0] pad_prev;  // {b, x, start, up, down, left, right} from the previous cycle.
+  // {y, a, b, x, start, up, down, left, right} from the previous cycle.
+  reg [8:0] pad_prev;
+  wire y_pressed     = pad_y     && !pad_prev[8];
+  wire a_pressed     = pad_a     && !pad_prev[7];
   wire b_pressed     = pad_b     && !pad_prev[6];
   wire x_pressed     = pad_x     && !pad_prev[5];
   wire start_pressed = pad_start && !pad_prev[4];
@@ -76,6 +77,17 @@ module tt_um_example #(
   wire signed [31:0] step_next = step_halve  ? step >>> 1 :
                                  step_double ? step <<< 1 : step;
 
+  // Escape iterations per pixel, 16 after reset. A doubles it and Y halves it,
+  // one press at a time, within 1 .. 128 (always a power of two); a press that
+  // would leave that range does nothing. A and Y in the same report cancel
+  // out. The core reads it when it starts a pixel.
+  reg [7:0] max_iter;
+  wire iter_double = a_pressed && !y_pressed && !max_iter[7];
+  wire iter_halve  = y_pressed && !a_pressed && !max_iter[0];
+  wire iter_change = iter_double || iter_halve;
+  wire [7:0] max_iter_next = iter_double ? max_iter << 1 :
+                             iter_halve  ? max_iter >> 1 : max_iter;
+
   // Frame size in pixels.
   reg [9:0] width;
   reg [8:0] height;
@@ -95,15 +107,17 @@ module tt_um_example #(
   // Frame scan. Pressing Start renders width x height pixels, row by row, from
   // (cx - width/2 * step, cy - height/2 * step) up to
   // (cx + (width/2 - 1) * step, cy + (height/2 - 1) * step): x increases along
-  // a row, y increases from row to row. When the frame is finished, or cx/cy
-  // or step change, the scan stops and waits for the next Start press. Start
-  // during a frame restarts it; Start together with an X/B press renders with
-  // the new step (it is loaded before the first ROW_SETUP cycle).
+  // a row, y increases from row to row. When the frame is finished, or cx/cy,
+  // step or max_iter change, the scan stops and waits for the next Start
+  // press. Start during a frame restarts it; Start together with an X/B/A/Y
+  // press renders with the new step or max_iter (both are loaded before the
+  // first ROW_SETUP cycle).
   //
   // The left edge of a row is reached without a multiplier: px is loaded with
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
   // cycles). Before the first row py is moved down by height/2 steps in the
-  // same way, in parallel. Each pixel then takes one core run (65 cycles).
+  // same way, in parallel. Each pixel then takes one core run
+  // (4 * max_iter + 1 cycles, 65 after reset).
   localparam [1:0] IDLE      = 2'd0;
   localparam [1:0] ROW_SETUP = 2'd1;
   localparam [1:0] RENDER    = 2'd2;
@@ -122,7 +136,7 @@ module tt_um_example #(
   wire core_busy;
   wire core_done;
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
-  // takes 1 load cycle + 4 * max_iteration iteration cycles.
+  // takes 1 load cycle + 4 * max_iter iteration cycles.
   wire core_start = state == RENDER && !core_busy;
 
   always @(posedge clk) begin
@@ -130,7 +144,8 @@ module tt_um_example #(
       step <= 32'sd1342177;
       width <= 10'd800;
       height <= 9'd480;
-      pad_prev <= 7'b0;
+      max_iter <= 8'd16;
+      pad_prev <= 9'b0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
       state <= IDLE;
@@ -140,9 +155,10 @@ module tt_um_example #(
       px_q4_28 <= 32'sd0;
       py_q4_28 <= 32'sd0;
     end else begin
-      pad_prev <= {pad_b, pad_x, pad_start, pad_up, pad_down, pad_left,
-                   pad_right};
+      pad_prev <= {pad_y, pad_a, pad_b, pad_x, pad_start, pad_up, pad_down,
+                   pad_left, pad_right};
       step <= step_next;
+      max_iter <= max_iter_next;
       cx_q4_28 <= cx_next;
       cy_q4_28 <= cy_next;
 
@@ -154,7 +170,7 @@ module tt_um_example #(
         y_cnt <= 9'd0;
         setup_y <= 1'b1;
         state <= ROW_SETUP;
-      end else if (move_x || move_y || step_change) begin
+      end else if (move_x || move_y || step_change || iter_change) begin
         state <= IDLE;
       end else begin
         case (state)
@@ -198,12 +214,13 @@ module tt_um_example #(
   wire [7:0] iteration_count;
   wire escaped;
 
-  mandelbrot_core #(.max_iteration(max_iteration)) core (
+  mandelbrot_core core (
     .clk(clk),
     .rst_n(rst_n),
     .start(core_start),
     .cx(px),
     .cy(py),
+    .max_iteration(max_iter),
     .busy(core_busy),
     .done(core_done),
     .iteration_count(iteration_count),

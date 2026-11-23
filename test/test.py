@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 
-# Escape iterations per pixel. Set with make MAX_ITERATION=n (RTL only), which
-# also builds the design with it; the chip uses 16.
-MAX_ITERATION = int(os.environ.get("MAX_ITERATION", "16"))
+# Escape iterations per pixel after reset. A doubles it and Y halves it, within
+# ITER_MIN..ITER_MAX (powers of two).
+MAX_ITERATION = 16
+ITER_MIN = 1
+ITER_MAX = 128
 Q_SCALE = 1 << 12
 
 # Coordinate step after reset, signed Q4.28: round(0.005 * 2^28). X halves it
@@ -19,9 +19,14 @@ STEP = 1342177
 STEP_MIN = 1
 STEP_MAX = 1 << 30
 
-# Each pixel takes 1 load cycle plus 4 * MAX_ITERATION iteration cycles (the
-# core takes 4 cycles per iteration).
-CYCLES_PER_RESULT = 4 * MAX_ITERATION + 1
+
+
+def cycles_per_result(max_iteration=MAX_ITERATION):
+    """Each pixel takes 1 load cycle plus 4 cycles per iteration."""
+    return 4 * max_iteration + 1
+
+
+CYCLES_PER_RESULT = cycles_per_result()
 # A few extra edges cover the gamepad synchronizer and press detection.
 RESULT_LATENCY = 2 * CYCLES_PER_RESULT + 8
 
@@ -35,9 +40,15 @@ ROW_SETUP_CYCLES = WIDTH // 2 + 2
 # Rising edges from the end of the GamepadPmod.send() that presses Start
 # (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
 # uo_out: synchronizer + press detection, the first ROW_SETUP
-# (ROW_SETUP_CYCLES), then one core run (CYCLES_PER_RESULT).
-# 467 for 16 iterations. Checked in RTL by test_full_frames.
-FIRST_RESULT_EDGES = 467 + 4 * (MAX_ITERATION - 16)
+# (ROW_SETUP_CYCLES), then one core run (cycles_per_result()). Checked in RTL
+# by test_full_frames (16 iterations) and test_stream (any).
+
+
+def first_result_edges(max_iteration=MAX_ITERATION):
+    return 467 + 4 * (max_iteration - 16)  # 467 for 16 iterations.
+
+
+FIRST_RESULT_EDGES = first_result_edges()
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -73,24 +84,25 @@ def signed_value(handle, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
-def mandelbrot_model(cx, cy):
+def mandelbrot_model(cx, cy, max_iteration=MAX_ITERATION):
     """Bit-exact model of mandelbrot_core with signed Q4.12 integer inputs.
 
     Returns (iteration_count, escaped).
     """
     x = y = 0
-    for step in range(1, MAX_ITERATION + 1):
+    for step in range(1, max_iteration + 1):
         next_x = ((x + y) * (x - y) + (cx << 12)) >> 12
         next_y = ((2 * x) * y + (cy << 12)) >> 12
         if not (-8192 <= next_x <= 8192) or not (-8192 <= next_y <= 8192):
             return step, True
         x, y = next_x, next_y
-    return MAX_ITERATION, False
+    return max_iteration, False
 
 
-def expected_pixel(cx_q4_28, cy_q4_28):
+def expected_pixel(cx_q4_28, cy_q4_28, max_iteration=MAX_ITERATION):
     """Expected uo_out for Q4.28 coordinates: escape iteration or 0."""
-    count, escaped = mandelbrot_model(cx_q4_28 >> 16, cy_q4_28 >> 16)
+    count, escaped = mandelbrot_model(cx_q4_28 >> 16, cy_q4_28 >> 16,
+                                      max_iteration)
     return count if escaped else 0
 
 
@@ -160,7 +172,6 @@ class GamepadPmod:
 
 
 async def start_and_reset(dut):
-    check_max_iteration(dut)
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
@@ -169,6 +180,7 @@ async def start_and_reset(dut):
         dut.core_start.value = 0
         dut.core_cx.value = 0
         dut.core_cy.value = 0
+        dut.core_max_iteration.value = MAX_ITERATION
 
     Clock(dut.clk, 20, unit="ns").start(start_high=False)
     await ClockCycles(dut.clk, 3)
@@ -179,15 +191,6 @@ async def start_and_reset(dut):
 def is_rtl(dut):
     # Internal signals and the extra tb instances only exist in RTL runs.
     return hasattr(dut, "core_cx")
-
-
-def check_max_iteration(dut):
-    """The simulated design was built with this run's MAX_ITERATION (RTL)."""
-    if is_rtl(dut):
-        built = int(dut.MAX_ITERATION.value)
-        assert built == MAX_ITERATION, (
-            f"design built with {built} iterations, tests expect "
-            f"{MAX_ITERATION}; set both with make MAX_ITERATION=n")
 
 
 def check_coordinates(dut, cx_q4_28, cy_q4_28):
@@ -213,6 +216,7 @@ async def test_reset(dut):
         dut.core_start.value = 0
         dut.core_cx.value = 0
         dut.core_cy.value = 0
+        dut.core_max_iteration.value = MAX_ITERATION
 
     Clock(dut.clk, 20, unit="ns").start(start_high=False)
     await ClockCycles(dut.clk, 3)
@@ -781,67 +785,141 @@ async def test_step_zoom(dut):
 
 @cocotb.test()
 async def test_max_iteration(dut):
-    """Core timing and every pixel of a small frame for MAX_ITERATION (RTL).
-
-    Meant for builds with more iterations than the chip, e.g. make max64
-    (make MAX_ITERATION=64 COCOTB_TEST_FILTER=test_max_iteration), but passes
-    for any MAX_ITERATION.
-    """
+    """A doubles the escape iterations, Y halves them; frames use them (RTL)."""
     if not is_rtl(dut):
         return
     await start_and_reset(dut)
-    dut._log.info("MAX_ITERATION = %d, %d cycles per pixel", MAX_ITERATION,
-                  CYCLES_PER_RESULT)
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+    top = dut.user_project
 
-    # Standalone core: every point runs all MAX_ITERATION iterations, exactly
-    # 4 cycles each, whether it escapes or not. 0 + 0i stays bounded and
-    # reports MAX_ITERATION.
-    for cx, cy in [(0.0, 0.0), (-0.75, 0.1)]:
-        expected = mandelbrot_model(round(cx * Q_SCALE), round(cy * Q_SCALE))
+    def check_iter(expected):
+        actual = int(top.max_iter.value)
+        assert actual == expected, f"max_iter {actual} != {expected}"
+
+    iters = MAX_ITERATION
+    check_iter(iters)
+
+    # A doubles, Y halves, one change per press, within ITER_MIN..ITER_MAX.
+    await pad.press("a")
+    iters *= 2
+    check_iter(iters)
+    await pad.press("a", times=3)  # 64, 128, then stays at 128.
+    iters = ITER_MAX
+    check_iter(iters)
+    await pad.press("y", times=8)  # 64 .. 1, then stays at 1.
+    iters = ITER_MIN
+    check_iter(iters)
+    await pad.press("a", times=4)
+    iters = 16
+    check_iter(iters)
+
+    # Holding a button acts once, even though the Pmod repeats the report.
+    await pad.send({"a"})
+    await pad.send({"a"})
+    await pad.send({"a"})
+    await pad.send(())
+    iters *= 2
+    check_iter(iters)
+
+    # A and Y in the same report cancel out; other buttons do not change it.
+    await pad.press("a", "y")
+    await pad.press("x", "b", "l", "r", "select")
+    check_iter(iters)
+    await pad.press("y")
+    iters //= 2
+    check_iter(iters)
+
+    # Standalone core: every point runs all max_iteration iterations, exactly
+    # 4 cycles each, whether it escapes or not. The core latches max_iteration
+    # at start, so changing the input during a point has no effect on it.
+    for n, cx, cy in [(64, 0.0, 0.0), (64, -0.75, 0.1), (1, 0.0, 0.0),
+                      (128, 0.0, 0.0)]:
+        expected = mandelbrot_model(round(cx * Q_SCALE), round(cy * Q_SCALE),
+                                    n)
         dut.core_cx.value = q4_12(cx)
         dut.core_cy.value = q4_12(cy)
+        dut.core_max_iteration.value = n
         dut.core_start.value = 1
         await rising_then_settle(dut)
         dut.core_start.value = 0
-        for _ in range(4 * MAX_ITERATION):
+        dut.core_max_iteration.value = 16 if n != 16 else 64
+        for _ in range(4 * n):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
             await rising_then_settle(dut)
         assert int(dut.core_done.value) == 1
         actual = (int(dut.core_iteration_count.value),
                   bool(int(dut.core_escaped.value)))
-        assert actual == expected, ((cx, cy), actual, expected)
-    assert mandelbrot_model(0, 0) == (MAX_ITERATION, False)
+        assert actual == expected, ((n, cx, cy), actual, expected)
+    dut.core_max_iteration.value = MAX_ITERATION
 
     # Small frame at -0.75 + 0.1i (the neck between the main cardioid and
     # the period-2 bulb), zoomed in 3 times (step 0.000625). With 64
     # iterations most of its pixels escape after more than 16.
-    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
     width, height = 16, 8
     set_frame_size(dut, width, height)
     cx, cy = await move_to(pad, 0, 0, -150, 20)
     check_coordinates(dut, cx, cy)
     await pad.press("x", times=3)
     step = STEP // 2 // 2 // 2
-    assert signed_value(dut.user_project.step, 32) == step
+    assert signed_value(top.step, 32) == step
+    pixels = frame_pixels(cx, cy, width, height, step)
+
+    def frame_cycles(n):
+        return (height * (width // 2 + 1) + len(pixels) * cycles_per_result(n)
+                + 2 * cycles_per_result(n) + 8)
 
     monitor = PixelMonitor(dut)
-    pixels = frame_pixels(cx, cy, width, height, step)
-    expected = [expected_pixel(x, y) for x, y in pixels]
-    await pad.press("start")
-    await ClockCycles(dut.clk, height * (width // 2 + 1)
-                      + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
-    monitor.stop()
+
+    # A change part way through a frame stops it; no further pixels start.
+    await pad.send({"start"})
+    await ClockCycles(dut.clk, width // 2 + 1 + 5 * CYCLES_PER_RESULT)
+    await pad.send({"start", "a"})  # Start still held: only the change.
+    await pad.send(())
+    iters = 32
+    check_iter(iters)
+    stopped_at = len(monitor.started)
+    assert 0 < stopped_at < width * height
+    await ClockCycles(dut.clk, 3 * cycles_per_result(iters))
+    assert len(monitor.started) == stopped_at
+
+    # Start and A in the same report render with 64 iterations.
+    monitor.started.clear()
+    monitor.results.clear()
+    await pad.send({"start", "a"})
+    await pad.send(())
+    iters = 64
+    check_iter(iters)
+    expected = [expected_pixel(x, y, iters) for x, y in pixels]
+    await ClockCycles(dut.clk, frame_cycles(iters))
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
     assert monitor.results == expected
-    assert int(dut.user_project.state.value) == 0  # IDLE
-    dut._log.info("Frame iteration counts: max %d, %d of %d above 16, "
-                  "%d inside", max(expected), sum(v > 16 for v in expected),
+    assert int(top.state.value) == 0  # IDLE
+    dut._log.info("64 iterations: max %d, %d of %d above 16, %d inside",
+                  max(expected), sum(v > 16 for v in expected),
                   len(expected), expected.count(0))
-    if MAX_ITERATION > 16:
-        # The extra iterations are really used.
-        assert any(v > 16 for v in expected)
+    assert any(v > 16 for v in expected)  # The extra iterations are used.
+    # With 16 iterations those pixels would all read differently.
+    assert expected != [expected_pixel(x, y, 16) for x, y in pixels]
+
+    # Y twice, then Start: the same frame with 16 iterations again.
+    monitor.started.clear()
+    monitor.results.clear()
+    await pad.press("y", times=2)
+    iters = 16
+    check_iter(iters)
+    await pad.press("start")
+    await ClockCycles(dut.clk, frame_cycles(iters))
+    monitor.stop()
+    assert monitor.results == [expected_pixel(x, y, iters) for x, y in pixels]
+
+    # Reset restores 16 iterations.
+    await pad.press("a")
+    dut.rst_n.value = 0
+    await rising_then_settle(dut)
+    dut.rst_n.value = 1
+    check_iter(MAX_ITERATION)
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +939,7 @@ def reset_values(dut):
     return {
         # Top level.
         "step": (top.step, STEP),
+        "max_iter": (top.max_iter, MAX_ITERATION),
         "width": (top.width, WIDTH),
         "height": (top.height, HEIGHT),
         "pad_prev": (top.pad_prev, 0),
@@ -876,6 +955,7 @@ def reset_values(dut):
         # Mandelbrot core.
         "core.cx_latched": (core.cx_latched, 0),
         "core.cy_latched": (core.cy_latched, 0),
+        "core.max_latched": (core.max_latched, 0),
         "core.x": (core.x, 0),
         "core.y": (core.y, 0),
         "core.step": (core.step, 0),
@@ -884,7 +964,7 @@ def reset_values(dut):
         "core.y_next_out": (core.y_next_out, 0),
         "core.busy": (core.busy, 0),
         "core.done": (core.done, 0),
-        "core.iteration_count": (core.iteration_count, MAX_ITERATION),
+        "core.iteration_count": (core.iteration_count, 0),
         "core.escaped": (core.escaped, 0),
         # Gamepad receiver.
         "gamepad.latch_sync": (pad.latch_sync, 0),
@@ -915,15 +995,19 @@ def check_reset_state(dut):
     assert not wrong, f"registers not at reset value: {wrong}"
 
 
-def result_edge(index):
+def result_edge(index, max_iteration=MAX_ITERATION):
     """Rising edges after the Start report to the edge that loads pixel index.
 
-    Pixels of a row are CYCLES_PER_RESULT apart. The last pixel of a row is
-    held for ROW_SETUP_CYCLES instead, while the next row is set up.
+    Pixels of a row are cycles_per_result() apart. The last pixel of a row is
+    held while the next row is set up: ROW_SETUP_CYCLES, or one core run if
+    that is longer (from 101 iterations), as the next row then waits for the
+    core.
     """
     row = index // WIDTH
-    return (FIRST_RESULT_EDGES + index * CYCLES_PER_RESULT
-            + row * (ROW_SETUP_CYCLES - CYCLES_PER_RESULT))
+    per_result = cycles_per_result(max_iteration)
+    row_gap = max(ROW_SETUP_CYCLES, per_result)
+    return (first_result_edges(max_iteration) + index * per_result
+            + row * (row_gap - per_result))
 
 
 async def render_full_frame(dut, pad, cx, cy):

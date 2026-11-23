@@ -8,29 +8,15 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = tt_um_example.v mandelbrot_core.v gamepad_pmod.v
 
-# Escape iterations per pixel (RTL only): make MAX_ITERATION=64 ...
-# The tests read it from the environment.
-MAX_ITERATION ?= 16
-export MAX_ITERATION
-
 ifneq ($(GATES),yes)
 
-# RTL simulation. Each MAX_ITERATION gets its own build directory, because a
-# parameter change alone does not trigger a rebuild.
-ifeq ($(MAX_ITERATION),16)
+# RTL simulation:
 SIM_BUILD				= sim_build/rtl
-else
-SIM_BUILD				= sim_build/rtl_mi$(MAX_ITERATION)
-endif
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
-COMPILE_ARGS    += -Ptb.MAX_ITERATION=$(MAX_ITERATION)
 
 else
 
 # Gate level simulation:
-ifneq ($(MAX_ITERATION),16)
-$(error The gate-level netlist has MAX_ITERATION 16; MAX_ITERATION=$(MAX_ITERATION) is RTL only)
-endif
 SIM_BUILD				= sim_build/gl
 COMPILE_ARGS    += -DGL_TEST
 COMPILE_ARGS    += -DFUNCTIONAL
@@ -57,8 +43,3 @@ COCOTB_TEST_MODULES = test
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
-
-# Pixel-exact small frame with 64 escape iterations (RTL), about a minute.
-.PHONY: max64
-max64:
-	$(MAKE) MAX_ITERATION=64 COCOTB_TEST_FILTER=test_max_iteration

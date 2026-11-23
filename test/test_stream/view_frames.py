@@ -61,8 +61,13 @@ def main():
     steps = (data["steps"] if "steps" in data
              else np.full(count, float(data["step"])))
     labels = data["labels"] if "labels" in data else [""] * count
-    max_iteration = (int(data["max_iteration"]) if "max_iteration" in data
-                     else DEFAULT_MAX_ITERATION)
+    # Escape iterations of each frame; older files hold one value or none.
+    if "max_iterations" in data:
+        max_iterations = [int(n) for n in data["max_iterations"]]
+    elif "max_iteration" in data:
+        max_iterations = [int(data["max_iteration"])] * count
+    else:
+        max_iterations = [DEFAULT_MAX_ITERATION] * count
 
     def extent(index):
         """Complex-plane bounds of a frame, matching the RTL scan.
@@ -76,7 +81,15 @@ def main():
         y0 = cy - (height // 2 + 0.5) * step
         return [x0, x0 + width * step, y0, y0 + height * step]
 
-    cmap, norm = make_colormap(max_iteration)
+    def colour_ticks(max_iteration):
+        """0 (inside), then quarters up to max_iteration, plus 1 when it does
+        not crowd "inside" (0, 1, 4, 8, 12, 16 for 16 iterations)."""
+        ticks = {0} | {round(max_iteration * k / 4) for k in range(1, 5)}
+        if max_iteration <= 16:
+            ticks.add(1)
+        return sorted(ticks)
+
+    cmap, norm = make_colormap(max_iterations[0])
     fig, ax = plt.subplots(figsize=(10, 6.6))
     fig.canvas.manager.set_window_title("Mandelbrot RTL frames")
     window = getattr(fig.canvas.manager, "window", None)
@@ -90,14 +103,7 @@ def main():
                       extent=extent(0), interpolation="nearest")
     ax.set_xlabel("Re(c)")
     ax.set_ylabel("Im(c)")
-    # 0 (inside), then quarters up to max_iteration, plus 1 when it does not
-    # crowd "inside" (0, 1, 4, 8, 12, 16 for 16 iterations).
-    ticks = {0} | {round(max_iteration * k / 4) for k in range(1, 5)}
-    if max_iteration <= 16:
-        ticks.add(1)
-    ticks = sorted(ticks)
-    bar = fig.colorbar(image, ax=ax, ticks=ticks, shrink=0.8)
-    bar.ax.set_yticklabels(["inside"] + [str(t) for t in ticks[1:]])
+    bar = fig.colorbar(image, ax=ax, shrink=0.8)
     bar.set_label("Escape iteration (uo_out)")
     fig.text(0.5, 0.01, "Space: next frame    q: quit", ha="center",
              color="#666666")
@@ -108,13 +114,21 @@ def main():
         current[0] = index
         image.set_data(frames[index])
         image.set_extent(extent(index))
+        # The colour scale follows this frame's escape iterations.
+        cmap, norm = make_colormap(max_iterations[index])
+        image.set_cmap(cmap)
+        image.set_norm(norm)
+        bar.update_normal(image)
+        ticks = colour_ticks(max_iterations[index])
+        bar.set_ticks(ticks, labels=["inside"] + [str(t) for t in ticks[1:]])
+        bar.minorticks_off()
         cx, cy = centres[index]
         escaped = np.count_nonzero(frames[index])
         label = f" ({labels[index]})" if labels[index] else ""
         ax.set_title(f"Frame {index + 1} of {count}{label}    centre "
                      f"{cx:+.4f} {cy:+.4f}i    step {steps[index]:.6f}\n"
                      f"{escaped} of {width * height} escape within "
-                     f"{max_iteration} iterations")
+                     f"{max_iterations[index]} iterations")
         fig.canvas.draw_idle()
 
     def on_key(event):

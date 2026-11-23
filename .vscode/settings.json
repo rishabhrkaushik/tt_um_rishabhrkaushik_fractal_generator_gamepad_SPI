@@ -2,5 +2,13 @@
   "verilog.linting.linter": "verilator",
   "verilog.linting.verilator.includePath": ["src"],
   "verilog.linting.verilator.arguments": "--timing -Wno-fatal",
-  "verilog.formatting.verilogHDL.formatter": "verible-verilog-format"
+  "verilog.formatting.verilogHDL.formatter": "verible-verilog-format",
+  "outline.icons": false,
+  "outline.problems.badges": false,
+  "outline.showArrays": false,
+  "outline.showBooleans": false,
+  "outline.showConstants": false,
+  "outline.showEnumMembers": false,
+  "outline.showEnums": false,
+  "outline.showVariables": false
 }
