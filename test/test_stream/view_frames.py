@@ -3,11 +3,12 @@
 
     python test/test_stream/view_frames.py [mandelbrot_frames.npz]
     python test/test_stream/view_frames.py --save [DIR]   # PNGs, no window
+    python test/test_stream/view_frames.py --save -n 6    # frame_6.png, ...
 
 Space shows the next frame (wrapping to the first after the last); q closes.
 --save writes frame_1.png, frame_2.png, ... (default: next to the .npz file)
 without opening a window, for when no working display is available; open them
-in the editor.
+in the editor. -n N starts the numbering at frame_N.png instead.
 Each pixel is the uo_out value the RTL produced: the escape iteration, or 0 for
 points that never escape (drawn black).
 """
@@ -49,6 +50,9 @@ def main():
     parser.add_argument("--save", nargs="?", const="", metavar="DIR",
                         help="write one PNG per frame instead of showing a "
                              "window (default DIR: next to the .npz file)")
+    parser.add_argument("-n", type=int, default=1, metavar="N",
+                        help="with --save, name the first PNG frame_N.png "
+                             "(default 1)")
     args = parser.parse_args()
     if args.save is not None:
         matplotlib.use("Agg")  # No display needed.
@@ -105,8 +109,9 @@ def main():
     ax.set_ylabel("Im(c)")
     bar = fig.colorbar(image, ax=ax, shrink=0.8)
     bar.set_label("Escape iteration (uo_out)")
+    # Key hint for the window only; saved PNGs leave it out.
     fig.text(0.5, 0.01, "Space: next frame    q: quit", ha="center",
-             color="#666666")
+             color="#666666", visible=args.save is None)
 
     current = [0]
 
@@ -140,7 +145,7 @@ def main():
         os.makedirs(out_dir, exist_ok=True)
         for index in range(count):
             show(index)
-            path = os.path.join(out_dir, f"frame_{index + 1}.png")
+            path = os.path.join(out_dir, f"frame_{index + args.n}.png")
             fig.savefig(path, dpi=100)
             print(path)
         return
