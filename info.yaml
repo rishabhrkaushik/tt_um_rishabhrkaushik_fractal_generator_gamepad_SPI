@@ -20,6 +20,7 @@ project:
     - "tt_um_example.v"
     - "mandelbrot_core.v"
     - "gamepad_pmod.v"
+    - "spi_slave.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -32,7 +33,7 @@ pinout:
   ui[4]: "GAMEPAD_LATCH"
   ui[5]: "GAMEPAD_CLK"
   ui[6]: "GAMEPAD_DATA"
-  ui[7]: ""
+  ui[7]: "SPI_MODE"
 
   # Outputs
   uo[0]: "ITERATION[0]"
@@ -45,10 +46,10 @@ pinout:
   uo[7]: "ITERATION[7]"
 
   # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
+  uio[0]: "SPI_CS_N"
+  uio[1]: "SPI_MOSI"
+  uio[2]: "SPI_MISO"
+  uio[3]: "SPI_SCK"
   uio[4]: ""
   uio[5]: ""
   uio[6]: ""

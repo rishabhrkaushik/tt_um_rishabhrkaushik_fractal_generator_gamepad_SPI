@@ -57,10 +57,68 @@ finished pixel, or zero when that pixel remained bounded through all
 iterations.
 It keeps its value while no frame is being rendered. A low `rst_n`
 synchronously clears the coordinates, the scan, the core and the output.
-`uio_in` and the other `ui_in` pins are unused, and all bidirectional pins are
-inputs (`uio_oe` is zero).
+
+### SPI mode
+
+`ui_in[7]` (`SPI_MODE`) selects how the design is controlled: 0 for the
+gamepad (as above), 1 for SPI. In SPI mode the gamepad is ignored, the frame
+registers are written and read over SPI, and the pixels of a frame are
+streamed over SPI (`uo_out` still shows each finished pixel). In gamepad mode
+the SPI port is inactive: writes are ignored and MISO is not driven. The
+registers keep their values across a mode change, so a view found with the
+gamepad can be read over SPI after switching. Change the mode only while no
+frame is rendering.
+
+The SPI slave (`src/spi_slave.v`) uses the Pmod SPI pinout on the
+bidirectional pins: `uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]`
+SCK. It works in SPI mode 0 or mode 3 without configuration: MOSI is sampled
+on the rising SCK edge, MISO changes on the falling edge, MSB first. MISO is
+only driven while CS_N is low. The shift registers are clocked by SCK itself,
+so the SPI clock does not depend on the system clock: the RP2040's fastest
+SPI master clock (62.5 MHz, half of the 125 MHz peripheral clock) works, and
+the register hand-over to the system clock only needs `clk` > SCK / 2
+(SCK up to 100 MHz with the 50 MHz clock). How fast the Tiny Tapeout I/O pads
+and multiplexer can run is a separate limit.
+
+CS_N must stay low for a whole transaction. A transaction starts with a
+command byte: bit 7 is 1 for a read and 0 for a write, bits 2:0 are the
+register address and bits 6:3 should be 0. A write follows with 4 data bytes
+per register; a read follows with one dummy byte and then 4 data bytes per
+register. Values are 32 bits, MSB first, and a transaction may continue with
+the next address after each 4 bytes (burst). MISO sends 0 during the command
+and dummy bytes and during writes.
+
+| Address | Register | Description |
+|---------|----------|-------------|
+| 0 | `cx` | Frame centre, real part, signed Q4.28 |
+| 1 | `cy` | Frame centre, imaginary part, signed Q4.28 |
+| 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset) |
+| 3 | `max_iter` | Escape iterations, bits 7:0 (16 after reset). Writing 0 stores 1 and 255 stores 254 |
+| 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset) |
+| 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset) |
+| 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 8) |
+| 7 | `stream` | Read only: pixel stream |
+
+Writing any of registers 0 to 5 stops a running frame, as the gamepad
+buttons do; write `ctrl` = 1 to render with the new values. A start clears
+the stream, and a pixel that was still running from an earlier frame is
+dropped, so the stream after a start begins with the new frame's first pixel.
+
+Reading address 7 (command `0x87`, then the dummy byte) returns one pixel per
+byte, in scan order, for as long as CS_N stays low. Each byte is the escape
+iteration of a pixel, or 0 for a pixel that stayed bounded, exactly as
+`uo_out` shows it. 0xFF means no pixel was ready yet; since `max_iter` is at
+most 254 it is never a pixel value, and the next byte tries again. Finished
+pixels wait in an 8-entry FIFO. A new pixel only starts when there is room
+for its result, so a slow reader pauses the frame instead of losing pixels.
+A pixel only leaves the FIFO once its byte has been sent completely; one that
+was being sent when CS_N went high is sent again by the next stream read. The
+master can either read fixed-size blocks and drop the 0xFF bytes, or read
+`ctrl` and then read exactly as many pixels as bits 11:8 say are ready.
 
 ## How to test
+
+### Gamepad mode (`ui_in[7]` = 0)
 
 Connect the Gamepad Pmod to the input Pmod header with a controller in port 1,
 and run the design at its 2 MHz clock. After reset `uo_out` is 0 and nothing is
@@ -69,8 +127,47 @@ at (-2.0, -1.2), and then a new pixel every 65 cycles. Move the centre with the
 D-pad, zoom with X (in) and B (out), change the iterations with A (double) and
 Y (halve), and press Start again to render the new view.
 
+### SPI mode (`ui_in[7]` = 1)
+
+Connect an SPI master such as an RP2040 to `uio[3:0]`. On the RP2040's SPI
+peripheral, use mode 0 with CS_N driven as a GPIO, or mode 3 (CPOL = 1,
+CPHA = 1) with the hardware chip select: in mode 0 the RP2040's hardware chip
+select goes high between frames, which would end each transaction after one
+byte. An example in MicroPython, with CS_N on a GPIO:
+
+```python
+from machine import SPI, Pin
+spi = SPI(0, baudrate=62_500_000, polarity=0, phase=0)
+cs = Pin(17, Pin.OUT, value=1)
+
+def write(addr, *values):
+    cs(0)
+    spi.write(bytes([addr]) + b"".join(v.to_bytes(4, "big") for v in values))
+    cs(1)
+
+def read_stream(n):
+    cs(0)
+    spi.write(b"\x87\x00")             # Stream read command and dummy byte.
+    data = spi.read(n)
+    cs(1)
+    return bytes(b for b in data if b != 0xFF)
+
+def q4_28(x):
+    return round(x * (1 << 28)) & 0xFFFFFFFF
+
+# 320 x 240 pixels centred on -0.5 + 0i, step 0.01, 64 iterations, then start.
+write(0, q4_28(-0.5), 0, q4_28(0.01), 64, 320, 240)
+write(6, 1)
+pixels = bytearray()
+while len(pixels) < 320 * 240:
+    pixels += read_stream(256)
+```
+
 ## External hardware
 
 [Gamepad Pmod](https://store.tinytapeout.com/products/Gamepad-Pmod-p741891425)
 with an SNES-style controller, on the input Pmod (`ui_in[4]` latch, `ui_in[5]`
-clock, `ui_in[6]` data).
+clock, `ui_in[6]` data), for gamepad mode. For SPI mode, an SPI master (for
+example the RP2040 on the Tiny Tapeout demo board) on the bidirectional Pmod
+(`uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]` SCK), and `ui_in[7]`
+high.
