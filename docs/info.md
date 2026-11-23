@@ -16,8 +16,8 @@ Pmod on `ui_in[6:4]`, and Start renders the frame.
 
 The centre is held internally as two signed Q4.28 values and starts at 0 + 0i
 after reset. Each press of Up or Down adds or subtracts `step` from cy; each
-press of Right or Left does the same for cx. `step` is 134218 in Q4.28
-(approximately 0.0005) after reset, and is also the distance between
+press of Right or Left does the same for cx. `step` is 1342177 in Q4.28
+(approximately 0.005) after reset, and is also the distance between
 neighbouring pixels, so one press moves the image by one pixel. X halves `step`
 (zoom in) and B doubles it (zoom out); halving rounds down, and a press that
 would take `step` below 1 or above 2^30 does nothing. A press is counted when a
@@ -60,7 +60,7 @@ inputs (`uio_oe` is zero).
 Connect the Gamepad Pmod to the input Pmod header with a controller in port 1,
 and run the design at its 2 MHz clock. After reset `uo_out` is 0 and nothing is
 rendered. Press Start: after 435 clock cycles `uo_out` shows the first pixel,
-at (-0.2, -0.12), and then a new pixel every 33 cycles. Move the centre with the
+at (-2.0, -1.2), and then a new pixel every 33 cycles. Move the centre with the
 D-pad, zoom with X (in) and B (out), and press Start again to render the new
 view.
 

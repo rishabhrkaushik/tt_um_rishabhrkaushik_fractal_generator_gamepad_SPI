@@ -6,6 +6,10 @@
 */
 module tb ();
 
+  // Escape iterations per pixel. Set with make MAX_ITERATION=n (RTL only; the
+  // gate-level netlist is built with the default of 16).
+  parameter integer MAX_ITERATION = 16;
+
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
   initial begin
     $dumpfile("tb.fst");
@@ -36,7 +40,7 @@ module tb ();
   wire [7:0] core_iteration_count;
   wire core_escaped;
 
-  mandelbrot_core test_core (
+  mandelbrot_core #(.max_iteration(MAX_ITERATION)) test_core (
       .clk(clk),
       .rst_n(rst_n),
       .start(core_start),
@@ -82,7 +86,11 @@ module tb ();
 `endif
 
   // Replace tt_um_example with your module name:
+`ifdef GL_TEST
   tt_um_example user_project (
+`else
+  tt_um_example #(.max_iteration(MAX_ITERATION)) user_project (
+`endif
 
       // Include power ports for the Gate Level test:
 `ifdef GL_TEST

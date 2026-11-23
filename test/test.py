@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 
-MAX_ITERATION = 16
+# Escape iterations per pixel. Set with make MAX_ITERATION=n (RTL only), which
+# also builds the design with it; the chip uses 16.
+MAX_ITERATION = int(os.environ.get("MAX_ITERATION", "16"))
 Q_SCALE = 1 << 12
 
-# Coordinate step after reset, signed Q4.28: round(0.0005 * 2^28). X halves it
+# Coordinate step after reset, signed Q4.28: round(0.005 * 2^28). X halves it
 # and B doubles it, within STEP_MIN..STEP_MAX.
-STEP = 134218
+STEP = 1342177
 STEP_MIN = 1
 STEP_MAX = 1 << 30
 
@@ -32,7 +36,8 @@ ROW_SETUP_CYCLES = WIDTH // 2 + 2
 # (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
 # uo_out: synchronizer + press detection, the first ROW_SETUP
 # (ROW_SETUP_CYCLES), then one core run (CYCLES_PER_RESULT).
-FIRST_RESULT_EDGES = 467  # Checked in RTL by test_full_frames.
+# 467 for 16 iterations. Checked in RTL by test_full_frames.
+FIRST_RESULT_EDGES = 467 + 4 * (MAX_ITERATION - 16)
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -155,6 +160,7 @@ class GamepadPmod:
 
 
 async def start_and_reset(dut):
+    check_max_iteration(dut)
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
@@ -173,6 +179,15 @@ async def start_and_reset(dut):
 def is_rtl(dut):
     # Internal signals and the extra tb instances only exist in RTL runs.
     return hasattr(dut, "core_cx")
+
+
+def check_max_iteration(dut):
+    """The simulated design was built with this run's MAX_ITERATION (RTL)."""
+    if is_rtl(dut):
+        built = int(dut.MAX_ITERATION.value)
+        assert built == MAX_ITERATION, (
+            f"design built with {built} iterations, tests expect "
+            f"{MAX_ITERATION}; set both with make MAX_ITERATION=n")
 
 
 def check_coordinates(dut, cx_q4_28, cy_q4_28):
@@ -427,7 +442,7 @@ async def test_frame_scan(dut):
     monitor = PixelMonitor(dut)
 
     # Nothing is rendered until Start is pressed, even after moving.
-    cx, cy = await move_to(pad, 0, 0, -200, 300)  # centre -0.1 + 0.15i
+    cx, cy = await move_to(pad, 0, 0, -200, 300)  # centre -1.0 + 1.5i
     await ClockCycles(dut.clk, 3 * CYCLES_PER_RESULT)
     assert monitor.started == []
 
@@ -530,10 +545,10 @@ async def test_frame_timing(dut):
     if is_rtl(dut):
         assert int(dut.user_project.width.value) == WIDTH
         assert int(dut.user_project.height.value) == HEIGHT
-    # Two B presses: step 0.002. Then move to centre -0.4 + 0.4i: the frame
-    # spans -1.2..0.398 and -0.08..0.878.
-    await pad.press("b", times=2)
-    step = STEP * 4
+    # One X press: step 671088 (about 0.0025). Then move to centre
+    # -0.5 + 0.5i: the frame spans about -1.5..0.4975 and -0.1..1.0975.
+    await pad.press("x")
+    step = STEP // 2  # Halving rounds down.
     cx, cy = await move_to(pad, 0, 0, -200, 200, step)
     check_coordinates(dut, cx, cy)
     pixels = frame_pixels(cx, cy, step=step)
@@ -647,10 +662,10 @@ async def test_step_zoom(dut):
 
     # X halves, B doubles, one change per press.
     await pad.press("x")
-    step //= 2
+    step //= 2  # Halving rounds down (1342177 -> 671088).
     check_step(step)
     await pad.press("x", times=2)
-    step = step // 2 // 2  # Halving rounds down (67109 -> 33554 -> 16777).
+    step = step // 2 // 2
     check_step(step)
     await pad.press("b", times=3)
     step *= 8
@@ -762,6 +777,71 @@ async def test_step_zoom(dut):
     await rising_then_settle(dut)
     dut.rst_n.value = 1
     check_step(STEP)
+
+
+@cocotb.test()
+async def test_max_iteration(dut):
+    """Core timing and every pixel of a small frame for MAX_ITERATION (RTL).
+
+    Meant for builds with more iterations than the chip, e.g. make max64
+    (make MAX_ITERATION=64 COCOTB_TEST_FILTER=test_max_iteration), but passes
+    for any MAX_ITERATION.
+    """
+    if not is_rtl(dut):
+        return
+    await start_and_reset(dut)
+    dut._log.info("MAX_ITERATION = %d, %d cycles per pixel", MAX_ITERATION,
+                  CYCLES_PER_RESULT)
+
+    # Standalone core: every point runs all MAX_ITERATION iterations, exactly
+    # 4 cycles each, whether it escapes or not. 0 + 0i stays bounded and
+    # reports MAX_ITERATION.
+    for cx, cy in [(0.0, 0.0), (-0.75, 0.1)]:
+        expected = mandelbrot_model(round(cx * Q_SCALE), round(cy * Q_SCALE))
+        dut.core_cx.value = q4_12(cx)
+        dut.core_cy.value = q4_12(cy)
+        dut.core_start.value = 1
+        await rising_then_settle(dut)
+        dut.core_start.value = 0
+        for _ in range(4 * MAX_ITERATION):
+            assert int(dut.core_busy.value) == 1
+            assert int(dut.core_done.value) == 0
+            await rising_then_settle(dut)
+        assert int(dut.core_done.value) == 1
+        actual = (int(dut.core_iteration_count.value),
+                  bool(int(dut.core_escaped.value)))
+        assert actual == expected, ((cx, cy), actual, expected)
+    assert mandelbrot_model(0, 0) == (MAX_ITERATION, False)
+
+    # Small frame at -0.75 + 0.1i (the neck between the main cardioid and
+    # the period-2 bulb), zoomed in 3 times (step 0.000625). With 64
+    # iterations most of its pixels escape after more than 16.
+    pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
+    width, height = 16, 8
+    set_frame_size(dut, width, height)
+    cx, cy = await move_to(pad, 0, 0, -150, 20)
+    check_coordinates(dut, cx, cy)
+    await pad.press("x", times=3)
+    step = STEP // 2 // 2 // 2
+    assert signed_value(dut.user_project.step, 32) == step
+
+    monitor = PixelMonitor(dut)
+    pixels = frame_pixels(cx, cy, width, height, step)
+    expected = [expected_pixel(x, y) for x, y in pixels]
+    await pad.press("start")
+    await ClockCycles(dut.clk, height * (width // 2 + 1)
+                      + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
+    monitor.stop()
+    assert monitor.started == [(core_input(x), core_input(y))
+                               for x, y in pixels]
+    assert monitor.results == expected
+    assert int(dut.user_project.state.value) == 0  # IDLE
+    dut._log.info("Frame iteration counts: max %d, %d of %d above 16, "
+                  "%d inside", max(expected), sum(v > 16 for v in expected),
+                  len(expected), expected.count(0))
+    if MAX_ITERATION > 16:
+        # The extra iterations are really used.
+        assert any(v > 16 for v in expected)
 
 
 # ---------------------------------------------------------------------------

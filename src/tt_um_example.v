@@ -6,7 +6,11 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-module tt_um_example (
+// max_iteration is 16 on the chip; the testbench may override it in RTL
+// simulation (1..255).
+module tt_um_example #(
+    parameter integer max_iteration = 16
+) (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
     input  wire [7:0] uio_in,   // IOs: Input path
@@ -16,8 +20,6 @@ module tt_um_example (
     input  wire       clk,      // clock
     input  wire       rst_n     // reset_n - low to reset
 );
-
-  localparam integer max_iteration = 16;
 
   // Gamepad Pmod on ui_in[4] (latch), ui_in[5] (clk) and ui_in[6] (data).
   wire pad_start;
@@ -61,7 +63,7 @@ module tt_um_example (
   wire left_pressed  = pad_left  && !pad_prev[1];
   wire right_pressed = pad_right && !pad_prev[0];
 
-  // Coordinate increment, signed Q4.28, round(0.0005 * 2^28) after reset. It
+  // Coordinate increment, signed Q4.28, round(0.005 * 2^28) after reset. It
   // is both the distance cx/cy move per D-pad press and the distance between
   // pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
   // time. It stays within 1 .. 2^30 so it never reaches zero or turns
@@ -125,7 +127,7 @@ module tt_um_example (
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      step <= 32'sd134218;
+      step <= 32'sd1342177;
       width <= 10'd800;
       height <= 9'd480;
       pad_prev <= 7'b0;

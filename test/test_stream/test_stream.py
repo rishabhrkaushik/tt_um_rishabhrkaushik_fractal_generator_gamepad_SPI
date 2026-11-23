@@ -2,16 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Record the iteration stream of full frames, without checking it.
 
-Runs the same sequence as test.test_full_frames (reset, render 800 x 480 at
-0 + 0i, move 5 left and 3 down, render again), but only samples uo_out for
-every pixel and saves the frames to mandelbrot_frames.npz in this directory.
-View them with view_frames.py.
+Renders the 800 x 480 frames listed in FRAMES, each after its D-pad and
+X/B presses, and only samples uo_out for every pixel (nothing is checked
+against a model). The frames are saved to mandelbrot_frames.npz in this
+directory; view them with view_frames.py.
 
 Run from the test/ directory, which uses test/Makefile and test/tb.v:
 
     make COCOTB_TEST_MODULES=test_stream.test_stream            # RTL
     make COCOTB_TEST_MODULES=test_stream.test_stream GATES=yes  # gate level
     python test_stream/view_frames.py
+
+With more escape iterations than the chip's 16 (RTL only, about 4x slower
+for 64), the frames go to mandelbrot_frames_mi<n>.npz instead:
+
+    make COCOTB_TEST_MODULES=test_stream.test_stream MAX_ITERATION=64
+    python test_stream/view_frames.py test_stream/mandelbrot_frames_mi64.npz
 
 Set STREAM_FILE to save somewhere else.
 """
@@ -30,25 +36,55 @@ from test import (
     CYCLES_PER_RESULT,
     FIRST_RESULT_EDGES,
     HEIGHT,
+    MAX_ITERATION,
     PMOD_HALF_PERIOD_FAST,
     STEP,
+    STEP_MAX,
+    STEP_MIN,
     WIDTH,
     GamepadPmod,
     is_rtl,
     move_to,
     result_edge,
     rising_then_settle,
+    signed_value,
     start_and_reset,
 )
 
 STREAM_FILE = os.environ.get(
     "STREAM_FILE",
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                 "mandelbrot_frames.npz"))
+                 "mandelbrot_frames.npz" if MAX_ITERATION == 16
+                 else f"mandelbrot_frames_mi{MAX_ITERATION}.npz"))
 
-# (dx, dy) D-pad presses before each frame, from the centre of the previous
-# frame. Same frames as test_full_frames; add entries for more frames.
-MOVES = [(0, 0), (-5, -3)]
+# (label, dx, dy, zoom) for each frame, applied to the view of the previous
+# frame: dx/dy D-pad presses (one pixel each, right/up positive), then zoom
+# presses (positive: X, halve the step; negative: B, double it). Add entries
+# for more frames.
+FRAMES = [
+    ("default", 0, 0, 0),
+    # Disabled for now; uncomment to render them too.
+    ("pan 50 left, 30 up", -50, 30, 0),
+    ("zoom in x2", 0, 0, 2),
+    ("zoom out x3", 0, 0, -3),
+]
+
+
+def zoomed_step(step, zoom):
+    """Step after zoom X (positive) or B (negative) presses, as in the RTL."""
+    for _ in range(abs(zoom)):
+        if zoom > 0 and step > STEP_MIN:
+            step //= 2  # Halving rounds down.
+        elif zoom < 0 and step < STEP_MAX:
+            step *= 2
+    return step
+
+
+async def zoom_by(pad, step, zoom):
+    """Press X (zoom > 0) or B (zoom < 0) abs(zoom) times; return the step."""
+    if zoom:
+        await pad.press("x" if zoom > 0 else "b", times=abs(zoom))
+    return zoomed_step(step, zoom)
 
 
 async def capture_frame(dut, pad):
@@ -84,29 +120,44 @@ async def capture_frame(dut, pad):
     return stream.reshape(HEIGHT, WIDTH)
 
 
-def save(frames, centres):
+def save(frames, centres, steps, labels):
     np.savez_compressed(
         STREAM_FILE,
         frames=np.stack(frames),           # (n, HEIGHT, WIDTH) uint8 uo_out
         centres=np.array(centres) / (1 << 28),  # (n, 2) cx, cy as floats
-        step=STEP / (1 << 28),             # distance between pixels
+        steps=np.array(steps) / (1 << 28),  # (n,) distance between pixels
+        labels=np.array(labels),           # (n,) what changed before a frame
+        max_iteration=MAX_ITERATION,       # largest uo_out value
     )
 
 
 @cocotb.test()
 async def test_stream_frames(dut):
-    """Render the frames in MOVES and save the uo_out stream of each."""
+    """Render the frames in FRAMES and save the uo_out stream of each."""
     pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
     await start_and_reset(dut)
     await rising_then_settle(dut)
 
     cx = cy = 0
-    frames, centres = [], []
-    for number, (dx, dy) in enumerate(MOVES, 1):
-        cx, cy = await move_to(pad, cx, cy, dx, dy)
-        dut._log.info("Frame %d/%d, centre %+.4f%+.4fi", number, len(MOVES),
-                      cx / (1 << 28), cy / (1 << 28))
+    step = STEP
+    frames, centres, steps, labels = [], [], [], []
+    for number, (label, dx, dy, zoom) in enumerate(FRAMES, 1):
+        cx, cy = await move_to(pad, cx, cy, dx, dy, step)
+        step = await zoom_by(pad, step, zoom)
+        if is_rtl(dut):
+            # Make sure the view is the one recorded with the frame.
+            top = dut.user_project
+            actual = (signed_value(top.cx_q4_28, 32),
+                      signed_value(top.cy_q4_28, 32),
+                      signed_value(top.step, 32))
+            assert actual == (cx, cy, step), (actual, (cx, cy, step))
+        dut._log.info("Frame %d/%d (%s): centre %+.4f%+.4fi, step %.6f",
+                      number, len(FRAMES), label, cx / (1 << 28),
+                      cy / (1 << 28), step / (1 << 28))
         frames.append(await capture_frame(dut, pad))
         centres.append((cx, cy))
-        save(frames, centres)  # After every frame, so partial runs are kept.
+        steps.append(step)
+        labels.append(label)
+        # After every frame, so partial runs are kept.
+        save(frames, centres, steps, labels)
         dut._log.info("Saved %d frame(s) to %s", len(frames), STREAM_FILE)
