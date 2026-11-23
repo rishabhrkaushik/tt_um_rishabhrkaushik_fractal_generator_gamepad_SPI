@@ -55,23 +55,6 @@ STREAM_FILE = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
                  "mandelbrot_frames.npz"))
 
-# (label, reset, dx, dy, zoom, iterations) for each frame, applied in that
-# order to the state of the previous frame:
-#   reset       pulse rst_n first: centre 0 + 0i, default step, 16 iterations
-#   dx, dy      D-pad presses (one pixel each, right/up positive)
-#   zoom        positive: X presses (halve the step); negative: B (double it)
-#   iterations  positive: A presses (double max_iter); negative: Y (halve it)
-# Add entries for more frames.
-FRAMES = [
-    ("default", False, 0, 0, 0, 0),
-    ("pan 50 left, 30 up", False, -50, 30, 0, 0),
-    ("zoom in x2", False, 0, 0, 2, 0),
-    ("zoom out x3", False, 0, 0, -3, 0),
-    # Halving rounded the step off, so only a reset gets the default view back.
-    ("64 iterations, default view", True, 0, 0, 0, 2),
-]
-
-
 def zoomed_step(step, zoom):
     """Step after zoom X (positive) or B (negative) presses, as in the RTL."""
     for _ in range(abs(zoom)):
@@ -87,6 +70,41 @@ async def zoom_by(pad, step, zoom):
     if zoom:
         await pad.press("x" if zoom > 0 else "b", times=abs(zoom))
     return zoomed_step(step, zoom)
+
+
+def presses_to(target, step, start=0.0):
+    """D-pad presses that move a centre from start to nearest target, with
+    one step (Q4.28) per press."""
+    return round((target - start) * (1 << 28) / step)
+
+
+# (label, reset, dx, dy, zoom, iterations) for each frame. Each frame starts
+# from the state of the previous one; reset first, then zoom, iterations and
+# the pan, so the pan moves by the new step:
+#   reset       pulse rst_n first: centre 0 + 0i, default step, 16 iterations
+#   dx, dy      D-pad presses (one pixel each, right/up positive)
+#   zoom        positive: X presses (halve the step); negative: B (double it)
+#   iterations  positive: A presses (double max_iter); negative: Y (halve it)
+# Add entries for more frames.
+STEP_ZOOM_4 = zoomed_step(STEP, 4)  # Step after 4 X presses from reset.
+FRAMES = [
+    # ("default", False, 0, 0, 0, 0),
+    # ("pan 50 left, 30 up", False, -50, 30, 0, 0),
+    # ("zoom in x2", False, 0, 0, 2, 0),
+    # ("zoom out x3", False, 0, 0, -3, 0),
+    # # Halving rounded the step off, so only a reset gets the default view
+    # # back.
+    # ("64 iterations, default view", True, 0, 0, 0, 2),
+    # 4 X presses (step / 16), 3 A presses (16 -> 128 iterations), then pan
+    # to the nearest point to -0.01292524 + 0.685001634i reachable in steps
+    # of the zoomed step. About 1 hour of simulation: 513 cycles per pixel.
+    ("128 iterations, zoom in x4, -0.0129 + 0.6850i", True,
+     presses_to(-0.01292524, STEP_ZOOM_4),
+     presses_to(0.685001634, STEP_ZOOM_4), 4, 3),
+    # Reset view (0 + 0i, step 0.005) with 3 A presses (128 iterations).
+    # Also about 1 hour.
+    ("128 iterations, default view", True, 0, 0, 0, 3),
+]
 
 
 def changed_iterations(max_iter, presses):
@@ -177,9 +195,9 @@ async def test_stream_frames(dut):
             cx = cy = 0
             step = STEP
             max_iter = MAX_ITERATION
-        cx, cy = await move_to(pad, cx, cy, dx, dy, step)
         step = await zoom_by(pad, step, zoom)
         max_iter = await change_iterations(pad, max_iter, iter_presses)
+        cx, cy = await move_to(pad, cx, cy, dx, dy, step)
         if is_rtl(dut):
             # Make sure the view is the one recorded with the frame.
             top = dut.user_project
