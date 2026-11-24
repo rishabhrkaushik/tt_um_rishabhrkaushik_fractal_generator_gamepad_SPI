@@ -3,14 +3,16 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+
+from spi_master import StreamReader
 
 
 # Escape iterations per pixel after reset. A doubles it and Y halves it, within
 # ITER_MIN..ITER_MAX (powers of two).
 MAX_ITERATION = 16
 ITER_MIN = 1
-ITER_MAX = 128
+ITER_MAX = 32768
 Q_SCALE = 1 << 12
 
 # Coordinate step after reset, signed Q4.28: round(0.005 * 2^28). X halves it
@@ -27,7 +29,8 @@ def cycles_per_result(max_iteration=MAX_ITERATION):
 
 
 CYCLES_PER_RESULT = cycles_per_result()
-# A few extra edges cover the gamepad synchronizer and press detection.
+# A few extra edges cover the gamepad synchronizer, press detection and the
+# stream reader picking up the last pixel.
 RESULT_LATENCY = 2 * CYCLES_PER_RESULT + 8
 
 # Frame size after reset, in pixels.
@@ -37,18 +40,17 @@ HEIGHT = 480
 # the next: width / 2 setup steps, the cycle that ends ROW_SETUP, and the cycle
 # the core is started.
 ROW_SETUP_CYCLES = WIDTH // 2 + 2
-# Rising edges from the end of the GamepadPmod.send() that presses Start
-# (PMOD_HALF_PERIOD_FAST) to the edge that loads the first pixel's result into
-# uo_out: synchronizer + press detection, the first ROW_SETUP
-# (ROW_SETUP_CYCLES), then one core run (cycles_per_result()). Checked in RTL
-# by test_full_frames (16 iterations) and test_stream (any).
 
 
-def first_result_edges(max_iteration=MAX_ITERATION):
-    return 467 + 4 * (max_iteration - 16)  # 467 for 16 iterations.
+def frame_cycles(width, height, max_iteration=MAX_ITERATION):
+    """Cycles to render a frame when the stream reader keeps up."""
+    row_gap = max(width // 2 + 2, cycles_per_result(max_iteration))
+    return height * row_gap + width * height * cycles_per_result(max_iteration)
 
 
-FIRST_RESULT_EDGES = first_result_edges()
+def stream_reader(dut, max_iteration=MAX_ITERATION):
+    """Background stream reader paced to read about 4 pixels per read."""
+    return StreamReader(dut, gap_cycles=4 * cycles_per_result(max_iteration))
 
 # Gamepad Pmod pins on ui_in.
 PMOD_LATCH = 4
@@ -100,7 +102,7 @@ def mandelbrot_model(cx, cy, max_iteration=MAX_ITERATION):
 
 
 def expected_pixel(cx_q4_28, cy_q4_28, max_iteration=MAX_ITERATION):
-    """Expected uo_out for Q4.28 coordinates: escape iteration or 0."""
+    """Expected stream pixel for Q4.28 coordinates: escape iteration or 0."""
     count, escaped = mandelbrot_model(cx_q4_28 >> 16, cy_q4_28 >> 16,
                                       max_iteration)
     return count if escaped else 0
@@ -174,7 +176,7 @@ class GamepadPmod:
 async def start_and_reset(dut):
     dut.ena.value = 1
     dut.ui_in.value = 0
-    dut.uio_in.value = 0
+    dut.uio_in.value = 1  # SPI CS_N high (idle).
     dut.rst_n.value = 0
     if hasattr(dut, "core_cx"):
         dut.core_start.value = 0
@@ -210,7 +212,7 @@ def pad_outputs(dut):
 async def test_reset(dut):
     dut.ena.value = 1
     dut.ui_in.value = 0
-    dut.uio_in.value = 0
+    dut.uio_in.value = 1  # SPI CS_N high (idle).
     dut.rst_n.value = 0
     if is_rtl(dut):
         dut.core_start.value = 0
@@ -231,7 +233,7 @@ async def test_reset(dut):
         assert int(dut.pad_is_present.value) == 0
 
     dut.rst_n.value = 1
-    # The coordinates start at 0 + 0i, which is bounded, so the output is black.
+    # Nothing is output without a frame; uo_out is unused.
     await rising_then_settle(dut, RESULT_LATENCY)
     assert int(dut.uo_out.value) == 0
     assert int(dut.uio_oe.value) == 0
@@ -403,30 +405,34 @@ async def move_to(pad, cx, cy, dx, dy, step=STEP):
 
 
 class PixelMonitor:
-    """Records the coordinates of every pixel the top level starts (RTL)."""
+    """Records the coordinates of every pixel the top level starts (RTL), and
+    reads the finished pixels from the SPI stream in the background."""
 
-    def __init__(self, dut):
+    def __init__(self, dut, max_iteration=MAX_ITERATION):
         self.dut = dut
         self.started = []  # (cx, cy) Q4.12 inputs latched by the core.
-        self.results = []  # uo_out value after each finished pixel.
+        self.reader = stream_reader(dut, max_iteration)
         self._task = cocotb.start_soon(self._run())
+
+    @property
+    def results(self):
+        """Streamed pixels, in order (the reader's list: clear() works)."""
+        return self.reader.pixels
+
+    async def wait_results(self, count, timeout_cycles=10000):
+        await self.reader.wait_for(count, timeout_cycles)
 
     async def _run(self):
         top = self.dut.user_project
-        result_pending = False
         while True:
             await FallingEdge(self.dut.clk)
-            if result_pending:  # result was loaded on this rising edge.
-                self.results.append(int(self.dut.uo_out.value))
-                result_pending = False
             if int(top.core_start.value):
                 self.started.append((signed_value(top.px, 16),
                                      signed_value(top.py, 16)))
-            if int(top.core_done.value):
-                result_pending = True
 
-    def stop(self):
+    async def stop(self):
         self._task.cancel()
+        await self.reader.stop()
 
 
 def set_frame_size(dut, width, height):
@@ -452,11 +458,11 @@ async def test_frame_scan(dut):
 
     await pad.press("start")
     pixels = frame_pixels(cx, cy, width, height)
-    frame_cycles = (height * (width // 2 + 1)
-                    + len(pixels) * CYCLES_PER_RESULT)
-    await ClockCycles(dut.clk, frame_cycles + RESULT_LATENCY)
+    scan_cycles = frame_cycles(width, height)
+    await ClockCycles(dut.clk, scan_cycles + RESULT_LATENCY)
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
+    await monitor.wait_results(len(pixels))
     assert monitor.results == [expected_pixel(x, y) for x, y in pixels]
     assert int(dut.user_project.core_busy.value) == 0
 
@@ -468,10 +474,10 @@ async def test_frame_scan(dut):
     monitor.started.clear()
     monitor.results.clear()
     await pad.press("start")
-    await ClockCycles(dut.clk, frame_cycles + RESULT_LATENCY)
+    await ClockCycles(dut.clk, scan_cycles + RESULT_LATENCY)
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
-    monitor.stop()
+    await monitor.stop()
 
 
 # @cocotb.test()  # Disabled.
@@ -535,12 +541,12 @@ async def test_frame_move_and_restart(dut):
                       + len(pixels) * CYCLES_PER_RESULT + RESULT_LATENCY)
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
-    monitor.stop()
+    await monitor.stop()
 
 
 # @cocotb.test()  # Disabled.
-async def test_frame_timing(dut):
-    """Full-size frame: check uo_out over the first row and a bit more.
+async def test_frame_first_rows(dut):
+    """Full-size frame: check the stream over the first row and a bit more.
 
     Uses only the pins, so it also runs at gate level.
     """
@@ -561,32 +567,13 @@ async def test_frame_timing(dut):
     expected = [expected_pixel(x, y) for x, y in pixels[:count]]
     assert len(set(expected)) > 5  # The row is not flat.
 
-    await pad.send({"start"})
-    edges = 0
-    if is_rtl(dut):
-        # Check FIRST_RESULT_EDGES: done pulses one edge before uo_out loads.
-        while not int(dut.user_project.core_done.value):
-            await rising_then_settle(dut)
-            edges += 1
-        await rising_then_settle(dut)
-        edges += 1
-        assert edges == FIRST_RESULT_EDGES
-        assert int(dut.uo_out.value) == expected[0]
-    # Sample each result in the middle of the CYCLES_PER_RESULT edges it is
-    # held for. The second row starts after another ROW_SETUP.
-    for index in range(count):
-        target = FIRST_RESULT_EDGES + index * CYCLES_PER_RESULT
-        if index >= WIDTH:
-            # ROW_SETUP starts when the last pixel of the row starts and
-            # overlaps its core run.
-            target += ROW_SETUP_CYCLES - CYCLES_PER_RESULT
-        target += CYCLES_PER_RESULT // 2
-        await rising_then_settle(dut, target - edges)
-        edges = target
-        actual = int(dut.uo_out.value)
-        assert actual == expected[index], (index, actual, expected[index])
-        assert int(dut.uio_oe.value) == 0
-    await pad.send(())
+    reader = stream_reader(dut)
+    await pad.press("start")
+    await reader.wait_for(count, 2 * frame_cycles(WIDTH, 2))
+    await reader.stop()
+    actual = reader.pixels[:count]
+    assert actual == expected, [
+        (i, a, e) for i, (a, e) in enumerate(zip(actual, expected)) if a != e]
 
 
 # @cocotb.test()  # Disabled.
@@ -754,11 +741,10 @@ async def test_step_zoom(dut):
     assert len(monitor.started) == stopped_at
 
     # Start renders the frame with the halved step.
-    frame_cycles = (height * (width // 2 + 1)
-                    + width * height * CYCLES_PER_RESULT + RESULT_LATENCY)
+    zoom_frame_cycles = frame_cycles(width, height) + RESULT_LATENCY
     monitor.started.clear()
     await pad.press("start")
-    await ClockCycles(dut.clk, frame_cycles)
+    await ClockCycles(dut.clk, zoom_frame_cycles)
     pixels = frame_pixels(cx, cy, width, height, step)
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
@@ -769,11 +755,11 @@ async def test_step_zoom(dut):
     await pad.send(())
     step *= 2
     check_step(step)
-    await ClockCycles(dut.clk, frame_cycles)
+    await ClockCycles(dut.clk, zoom_frame_cycles)
     pixels = frame_pixels(cx, cy, width, height, step)
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
-    monitor.stop()
+    await monitor.stop()
 
     # Reset restores the default step.
     await pad.press("b")
@@ -803,10 +789,10 @@ async def test_max_iteration(dut):
     await pad.press("a")
     iters *= 2
     check_iter(iters)
-    await pad.press("a", times=3)  # 64, 128, then stays at 128.
+    await pad.press("a", times=11)  # 64 .. 32768, then stays at 32768.
     iters = ITER_MAX
     check_iter(iters)
-    await pad.press("y", times=8)  # 64 .. 1, then stays at 1.
+    await pad.press("y", times=16)  # 16384 .. 1, then stays at 1.
     iters = ITER_MIN
     check_iter(iters)
     await pad.press("a", times=4)
@@ -832,8 +818,12 @@ async def test_max_iteration(dut):
     # Standalone core: every point runs all max_iteration iterations, exactly
     # 4 cycles each, whether it escapes or not. The core latches max_iteration
     # at start, so changing the input during a point has no effect on it.
+    # -0.75 + 0.01i escapes after more than 255 iterations.
+    deep = (-0.75, 0.01)
+    assert 255 < mandelbrot_model(round(deep[0] * Q_SCALE),
+                                  round(deep[1] * Q_SCALE), 1000)[0] < 1000
     for n, cx, cy in [(64, 0.0, 0.0), (64, -0.75, 0.1), (1, 0.0, 0.0),
-                      (128, 0.0, 0.0)]:
+                      (128, 0.0, 0.0), (1000, *deep), (300, 0.0, 0.0)]:
         expected = mandelbrot_model(round(cx * Q_SCALE), round(cy * Q_SCALE),
                                     n)
         dut.core_cx.value = q4_12(cx)
@@ -865,9 +855,8 @@ async def test_max_iteration(dut):
     assert signed_value(top.step, 32) == step
     pixels = frame_pixels(cx, cy, width, height, step)
 
-    def frame_cycles(n):
-        return (height * (width // 2 + 1) + len(pixels) * cycles_per_result(n)
-                + 2 * cycles_per_result(n) + 8)
+    def small_frame_cycles(n):
+        return frame_cycles(width, height, n) + 2 * cycles_per_result(n) + 8
 
     monitor = PixelMonitor(dut)
 
@@ -891,11 +880,12 @@ async def test_max_iteration(dut):
     iters = 64
     check_iter(iters)
     expected = [expected_pixel(x, y, iters) for x, y in pixels]
-    await ClockCycles(dut.clk, frame_cycles(iters))
+    await ClockCycles(dut.clk, small_frame_cycles(iters))
     assert monitor.started == [(core_input(x), core_input(y))
                                for x, y in pixels]
-    assert monitor.results == expected
     assert int(top.state.value) == 0  # IDLE
+    await monitor.wait_results(len(pixels))
+    assert monitor.results == expected
     dut._log.info("64 iterations: max %d, %d of %d above 16, %d inside",
                   max(expected), sum(v > 16 for v in expected),
                   len(expected), expected.count(0))
@@ -910,8 +900,9 @@ async def test_max_iteration(dut):
     iters = 16
     check_iter(iters)
     await pad.press("start")
-    await ClockCycles(dut.clk, frame_cycles(iters))
-    monitor.stop()
+    await ClockCycles(dut.clk, small_frame_cycles(iters))
+    await monitor.wait_results(len(pixels))
+    await monitor.stop()
     assert monitor.results == [expected_pixel(x, y, iters) for x, y in pixels]
 
     # Reset restores 16 iterations.
@@ -951,7 +942,6 @@ def reset_values(dut):
         "setup_y": (top.setup_y, 0),
         "px_q4_28": (top.px_q4_28, 0),
         "py_q4_28": (top.py_q4_28, 0),
-        "result": (top.result, 0),
         "mode_sync": (top.mode_sync, 0),
         "req_sync": (top.req_sync, 0),
         "spi_rd_data": (top.spi_rd_data, 0),
@@ -1020,23 +1010,8 @@ def check_reset_state(dut):
     assert not wrong, f"registers not at reset value: {wrong}"
 
 
-def result_edge(index, max_iteration=MAX_ITERATION):
-    """Rising edges after the Start report to the edge that loads pixel index.
-
-    Pixels of a row are cycles_per_result() apart. The last pixel of a row is
-    held while the next row is set up: ROW_SETUP_CYCLES, or one core run if
-    that is longer (from 101 iterations), as the next row then waits for the
-    core.
-    """
-    row = index // WIDTH
-    per_result = cycles_per_result(max_iteration)
-    row_gap = max(ROW_SETUP_CYCLES, per_result)
-    return (first_result_edges(max_iteration) + index * per_result
-            + row * (row_gap - per_result))
-
-
 async def render_full_frame(dut, pad, cx, cy):
-    """Press Start and check uo_out for every pixel of an 800 x 480 frame."""
+    """Press Start and check the stream for every pixel of an 800 x 480 frame."""
     pixels = frame_pixels(cx, cy)
     expected = [expected_pixel(x, y) for x, y in pixels]
     dut._log.info(
@@ -1047,49 +1022,26 @@ async def render_full_frame(dut, pad, cx, cy):
         pixels[0][1] / (1 << 28), pixels[-1][1] / (1 << 28),
         sum(1 for v in expected if v), len(expected))
 
-    await pad.send({"start"})
-    # send() returns just after a rising edge; call that edge 0. From here on
-    # the test sits on falling edges, "edges" rising edges after edge 0.
-    await FallingEdge(dut.clk)
-    edges = 0
-    if is_rtl(dut):
-        # Check FIRST_RESULT_EDGES: done pulses one edge before uo_out loads.
-        while not int(dut.user_project.core_done.value):
-            await rising_then_settle(dut)
-            edges += 1
-        await rising_then_settle(dut)
-        edges += 1
-        assert edges == FIRST_RESULT_EDGES, edges
+    reader = stream_reader(dut)
+    await pad.press("start")
+    for rows in range(48, HEIGHT + 1, 48):
+        await reader.wait_for(rows * WIDTH, 2 * frame_cycles(WIDTH, 48))
+        dut._log.info("  rows 0..%d streamed", rows - 1)
+    await reader.stop()
 
-    # Sample each result in the middle of the edges it is held for. Timer
-    # jumps whole clock periods, so the simulator runs freely between samples
-    # instead of waking Python on every edge.
-    mismatches = []
-    for index, value in enumerate(expected):
-        target = result_edge(index) + CYCLES_PER_RESULT // 2
-        await Timer((target - edges) * CLOCK_PERIOD_NS, unit="ns")
-        edges = target
-        actual = int(dut.uo_out.value)
-        if actual != value:
-            mismatches.append((index // WIDTH, index % WIDTH, actual, value))
-        assert int(dut.uio_oe.value) == 0
-        if index % (WIDTH * 48) == WIDTH * 48 - 1:
-            dut._log.info("  rows 0..%d done, %d mismatches",
-                          index // WIDTH, len(mismatches))
+    mismatches = [(i // WIDTH, i % WIDTH, a, e)
+                  for i, (a, e) in enumerate(zip(reader.pixels, expected))
+                  if a != e]
     assert not mismatches, (
         f"{len(mismatches)} pixels wrong; first (row, col, actual, expected): "
         f"{mismatches[:10]}")
+    assert len(reader.pixels) == len(expected)
 
-    # The frame is finished: the scan stops and the last result stays on
-    # uo_out.
-    last = expected[-1]
-    await Timer(3 * CYCLES_PER_RESULT * CLOCK_PERIOD_NS, unit="ns")
-    assert int(dut.uo_out.value) == last
+    # The frame is finished: the scan stops.
+    await ClockCycles(dut.clk, 3 * CYCLES_PER_RESULT)
     if is_rtl(dut):
         assert int(dut.user_project.state.value) == 0  # IDLE
         assert int(dut.user_project.core_busy.value) == 0
-
-    await pad.send(())  # Release Start.
 
 
 @cocotb.test()

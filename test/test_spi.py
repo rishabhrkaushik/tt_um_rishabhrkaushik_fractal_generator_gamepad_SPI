@@ -2,15 +2,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """SPI mode tests: register access and the pixel stream.
 
-The SPI master below is bit-banged from cocotb with its own clock, unrelated
-to the 50 MHz design clock, at the RP2040's fastest SPI master clock
-(62.5 MHz) unless a test says otherwise. Only pins are used, so the tests also
-run at gate level; internal registers are checked as well in RTL runs.
+The SPI master (spi_master.py) is bit-banged from cocotb with its own clock,
+unrelated to the 50 MHz design clock, at the RP2040's fastest SPI master
+clock (62.5 MHz) unless a test says otherwise. Only pins are used, so the
+tests also run at gate level; internal registers are checked as well in RTL
+runs.
 """
 
 import cocotb
 from cocotb.triggers import ClockCycles, Timer
 
+from spi_master import (
+    CTRL,
+    CX,
+    CY,
+    FIFO_DEPTH,
+    HEIGHT_REG,
+    MAX_ITER,
+    NO_PIXEL,
+    READ,
+    RP2040_SCK_HZ,
+    SPI_MISO,
+    STATUS_BUSY,
+    STATUS_SPI_MODE,
+    STEP_REG,
+    STREAM,
+    WIDTH_REG,
+    SpiMaster,
+    be32,
+    fifo_level,
+    read_reg,
+    read_regs,
+    read_stream,
+    set_mode,
+    write_regs,
+)
 # Helpers shared with test/test.py. Only helpers are imported, so cocotb does
 # not also discover and run that module's tests from here.
 from test import (
@@ -25,133 +51,6 @@ from test import (
     start_and_reset,
     wrap32,
 )
-
-# uio pins (Pmod SPI pinout) and the mode select on ui_in.
-SPI_CS_N = 0
-SPI_MOSI = 1
-SPI_MISO = 2
-SPI_SCK = 3
-SPI_MODE = 7
-
-RP2040_SCK_HZ = 62.5e6  # clk_peri / 2 at the default 125 MHz.
-
-# Register addresses.
-CX, CY, STEP_REG, MAX_ITER, WIDTH_REG, HEIGHT_REG, CTRL, STREAM = range(8)
-READ = 0x80
-NO_PIXEL = 0xFF
-FIFO_DEPTH = 8
-
-# Status register (CTRL read).
-STATUS_BUSY = 1 << 0
-STATUS_SPI_MODE = 1 << 1
-
-
-def fifo_level(status):
-    return (status >> 8) & 0xF
-
-
-class SpiMaster:
-    """Bit-banged SPI master on uio_in/uio_out, mode 0 or mode 3."""
-
-    def __init__(self, dut, sck_hz=RP2040_SCK_HZ, mode=0):
-        assert mode in (0, 3)
-        self.dut = dut
-        self.half_ps = round(1e12 / sck_hz / 2)
-        self.cpol = 1 if mode == 3 else 0
-        # Pin values are kept here: a write to uio_in only shows up when read
-        # back after the simulator has applied it, so read-modify-write of
-        # the signal within one time step would lose earlier changes.
-        self.pins = 0
-        self._drive(cs_n=1, sck=self.cpol, mosi=0)
-        self.expect_miso = True  # False in gamepad mode: MISO stays off.
-
-    def _drive(self, **bits):
-        for name, pin in (("cs_n", SPI_CS_N), ("sck", SPI_SCK),
-                          ("mosi", SPI_MOSI)):
-            if name in bits:
-                self.pins = (self.pins & ~(1 << pin)) | (bits[name] << pin)
-        self.dut.uio_in.value = self.pins
-
-    def select(self, selected):
-        """Drive CS_N without clocking."""
-        self._drive(cs_n=int(not selected))
-
-    def _miso(self):
-        oe = (int(self.dut.uio_oe.value) >> SPI_MISO) & 1
-        if not self.expect_miso:
-            assert not oe, "MISO driven in gamepad mode"
-            return 0
-        assert oe, "MISO not driven while CS_N is low"
-        return (int(self.dut.uio_out.value) >> SPI_MISO) & 1
-
-    async def _half(self):
-        await Timer(self.half_ps, unit="ps")
-
-    async def transfer(self, data):
-        """One transaction: CS_N low, exchange the bytes, CS_N high."""
-        received = []
-        self._drive(cs_n=0)
-        await self._half()
-        for byte in data:
-            value = 0
-            for i in range(7, -1, -1):
-                bit = (byte >> i) & 1
-                if self.cpol == 0:
-                    # Data changes while SCK is low; sampled on the rise.
-                    self._drive(mosi=bit)
-                    await self._half()
-                    value = (value << 1) | self._miso()
-                    self._drive(sck=1)
-                    await self._half()
-                    self._drive(sck=0)
-                else:
-                    # Data changes on the fall; sampled on the rise.
-                    self._drive(sck=0, mosi=bit)
-                    await self._half()
-                    value = (value << 1) | self._miso()
-                    self._drive(sck=1)
-                    await self._half()
-            received.append(value)
-        await self._half()
-        self._drive(cs_n=1, mosi=0)
-        await self._half()  # Minimum CS_N high time.
-        return received
-
-
-def be32(value):
-    return list((value & 0xFFFFFFFF).to_bytes(4, "big"))
-
-
-async def write_regs(spi, addr, *values):
-    """Write consecutive registers from addr in one burst."""
-    data = [addr]
-    for value in values:
-        data += be32(value)
-    received = await spi.transfer(data)
-    assert received == [0] * len(data), received
-
-
-async def read_regs(spi, addr, count=1):
-    """Read count consecutive registers from addr in one burst."""
-    received = await spi.transfer([READ | addr, 0] + [0] * (4 * count))
-    assert received[:2] == [0, 0], received[:2]
-    return [int.from_bytes(bytes(received[2 + 4 * i:6 + 4 * i]), "big")
-            for i in range(count)]
-
-
-async def read_reg(spi, addr):
-    return (await read_regs(spi, addr))[0]
-
-
-async def read_stream(spi, count):
-    received = await spi.transfer([READ | STREAM, 0] + [0] * count)
-    assert received[:2] == [0, 0], received[:2]
-    return received[2:]
-
-
-def set_mode(dut, spi_mode):
-    value = int(dut.ui_in.value) & ~(1 << SPI_MODE)
-    dut.ui_in.value = value | (int(spi_mode) << SPI_MODE)
 
 
 async def reset_spi(dut, mode=0, sck_hz=RP2040_SCK_HZ):
@@ -208,11 +107,11 @@ async def test_spi_registers(dut, mode, sck_hz):
 
     # Single writes, each read back.
     values = {CX: -0x12345678, CY: 0x7EDCBA98, STEP_REG: 0x00ABCDEF,
-              MAX_ITER: 200, WIDTH_REG: 640, HEIGHT_REG: 360}
+              MAX_ITER: 40000, WIDTH_REG: 640, HEIGHT_REG: 360}
     for addr, value in values.items():
         await write_regs(spi, addr, value)
         assert await read_reg(spi, addr) == u32(value), addr
-    check_internal(dut, values[CX], values[CY], values[STEP_REG], 200, 640,
+    check_internal(dut, values[CX], values[CY], values[STEP_REG], 40000, 640,
                    360)
 
     # A burst write of all six, then a burst read.
@@ -225,17 +124,18 @@ async def test_spi_registers(dut, mode, sck_hz):
     await write_regs(spi, CY, 0x11111111)
     assert await read_regs(spi, CY, 5) == [0x11111111, 0x40000000, 9, 32, 16]
 
-    # Fields are truncated to their width; max_iter keeps 1..254 so a pixel
-    # can never read as the 0xFF "no pixel" filler.
-    for value, expected in [(0, 1), (255, 254), (254, 254), (1, 1),
-                            (0x1234, 0x34), (0x100, 1)]:
+    # Fields are truncated to their width; max_iter keeps 1..0xFFFE so a
+    # pixel can never read as the 0xFFFF "no pixel" filler.
+    for value, expected in [(0, 1), (0xFFFF, 0xFFFE), (0xFFFE, 0xFFFE),
+                            (1, 1), (255, 255), (0x12345, 0x2345),
+                            (0x10000, 1), (0xFFFFFFFF, 0xFFFE)]:
         await write_regs(spi, MAX_ITER, value)
         assert await read_reg(spi, MAX_ITER) == expected, value
     await write_regs(spi, WIDTH_REG, 0xFFFFFC01, 0xFFFFFE02)
     assert await read_regs(spi, WIDTH_REG, 2) == [0x001, 0x002]
 
     # The stream address is read only, and a burst read that reaches it
-    # continues as a stream (no frame: only 0xFF filler).
+    # continues as a stream (no frame: only 0xFFFF filler).
     await write_regs(spi, STREAM, 0x12345678)
     assert await read_regs(spi, CTRL, 2) == [STATUS_SPI_MODE, 0xFFFFFFFF]
     assert await read_stream(spi, 5) == [NO_PIXEL] * 5
@@ -250,36 +150,35 @@ async def test_spi_registers(dut, mode, sck_hz):
 
 @cocotb.test()
 async def test_spi_mode_select(dut):
-    """Gamepad mode: SPI inactive. SPI mode: gamepad ignored."""
+    """Gamepad mode: SPI writes ignored. SPI mode: gamepad ignored.
+
+    Reads (registers and the stream) work in both modes.
+    """
     await start_and_reset(dut)
     spi = SpiMaster(dut)
     pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
 
-    # Gamepad mode: the gamepad moves the view; SPI writes are ignored and
-    # MISO is never driven (the master checks that on every bit).
+    # Gamepad mode: the gamepad moves the view; SPI writes are ignored, but
+    # the registers read back over SPI (MISO is driven while CS_N is low).
     await pad.press("right", times=3)
     await pad.press("x")
     await pad.press("a")
     step = STEP // 2
-    spi.expect_miso = False
     await spi.transfer([CX] + be32(0x5555) + be32(0x6666))
     await spi.transfer([CTRL] + be32(1))
-    await spi.transfer([READ | CX, 0] + [0] * 8)
-    spi.select(True)
-    await ClockCycles(dut.clk, 2)
-    assert int(dut.uio_oe.value) == 0
-    spi.select(False)
     await ClockCycles(dut.clk, 1000)
-    assert int(dut.uo_out.value) == 0  # The start write did nothing.
+    expected = [3 * STEP, 0, step, 32, 800, 480, 0]
+    assert await read_regs(spi, CX, 7) == expected  # Not busy: no start.
+    assert await read_stream(spi, 3) == [NO_PIXEL] * 3
+    assert int(dut.uo_out.value) == 0  # The dedicated outputs are unused.
     if is_rtl(dut):
         assert int(dut.user_project.state.value) == 0  # IDLE
 
     # SPI mode: the view chosen with the gamepad reads back, writes work and
     # gamepad presses are ignored.
     set_mode(dut, True)
-    spi.expect_miso = True
     await ClockCycles(dut.clk, 3)
-    expected = [3 * STEP, 0, step, 32, 800, 480, STATUS_SPI_MODE]
+    expected[CTRL] = STATUS_SPI_MODE
     assert await read_regs(spi, CX, 7) == expected
     await write_regs(spi, CY, -STEP)
     expected[CY] = u32(-STEP)
@@ -291,10 +190,9 @@ async def test_spi_mode_select(dut):
     await ClockCycles(dut.clk, 3)
     await pad.press("up")
     await pad.press("right")
-    set_mode(dut, True)
-    await ClockCycles(dut.clk, 3)
     expected[CX] = 3 * STEP + step
     expected[CY] = u32(-STEP + step)
+    expected[CTRL] = 0
     assert await read_regs(spi, CX, 7) == expected
 
 
@@ -320,7 +218,7 @@ async def collect_by_level(dut, spi, count, timeout_cycles):
 
 
 async def collect_by_filler(dut, spi, count, chunk, timeout_cycles):
-    """Read count pixels in fixed-size stream reads, dropping 0xFF filler."""
+    """Read count pixels in fixed-size stream reads, dropping the filler."""
     pixels = []
     for _ in range(timeout_cycles // 50):
         if len(pixels) >= count:
@@ -362,7 +260,16 @@ async def test_spi_stream(dut, mode):
     assert fifo_level(status) == FIFO_DEPTH, hex(status)
     if is_rtl(dut):
         assert int(dut.user_project.core_busy.value) == 0  # Stalled.
-    pixels = await collect_by_level(dut, spi, len(expected), timeout)
+    # A read that ends part way through a pixel: the first pixel is sent
+    # completely, then only the high byte of the second. The next stream
+    # read sends the second pixel again in full.
+    received = await spi.transfer([READ | STREAM, 0, 0, 0, 0])
+    assert received[:2] == [0, 0]
+    assert (received[2] << 8) | received[3] == expected[0]
+    assert received[4] == expected[1] >> 8
+    assert fifo_level(await read_reg(spi, CTRL)) == FIFO_DEPTH - 1
+    pixels = [expected[0]]
+    pixels += await collect_by_level(dut, spi, len(expected) - 1, timeout)
     assert pixels == expected
 
     # The frame is over: not busy, nothing left, filler only.
@@ -385,6 +292,20 @@ async def test_spi_stream(dut, mode):
         dut, spi, len(expected), 2 * frame_cycles(width, height, max_iter))
     assert pixels == expected
     dut._log.info("64 iterations: %s", expected)
+
+    # A column at -0.75 + 0.009i .. 0.018i (near the neck) with 1000
+    # iterations: pixels above 255 use both bytes.
+    cx, cy, step, max_iter, width, height = (-201326592, 4026532, 805306,
+                                             1000, 1, 4)
+    await configure(spi, cx, cy, step, max_iter, width, height)
+    await write_regs(spi, CTRL, 1)
+    expected = [expected_pixel(x, y, max_iter)
+                for x, y in frame_pixels(cx, cy, width, height, step)]
+    assert any(v > 255 for v in expected), expected
+    pixels = await collect_by_level(
+        dut, spi, len(expected), 2 * frame_cycles(width, height, max_iter))
+    assert pixels == expected
+    dut._log.info("1000 iterations: %s", expected)
 
 
 @cocotb.test()

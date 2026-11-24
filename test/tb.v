@@ -31,10 +31,10 @@ module tb ();
   reg core_start;
   reg signed [15:0] core_cx;
   reg signed [15:0] core_cy;
-  reg [7:0] core_max_iteration;
+  reg [15:0] core_max_iteration;
   wire core_busy;
   wire core_done;
-  wire [7:0] core_iteration_count;
+  wire [15:0] core_iteration_count;
   wire core_escaped;
 
   mandelbrot_core test_core (

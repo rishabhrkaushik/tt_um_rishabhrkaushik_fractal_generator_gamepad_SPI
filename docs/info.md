@@ -22,7 +22,7 @@ neighbouring pixels, so one press moves the image by one pixel. X halves `step`
 (zoom in) and B doubles it (zoom out); halving rounds down, and a press that
 would take `step` below 1 or above 2^30 does nothing. A doubles the number of
 escape iterations per pixel and Y halves it, from 16 after reset, within 1 to
-128. A press is counted when a button changes from released to pressed, so
+32768 (`max_iter` is a 16-bit register). A press is counted when a button changes from released to pressed, so
 holding a button acts only once. Opposite directions, X and B, or A and Y
 pressed in the same report cancel out, other buttons are ignored, and the
 coordinates wrap around at +/-8.
@@ -52,22 +52,21 @@ iterations a new result is produced every 65 clock cycles within a row. A full
 frame then takes about 25 million cycles, or about 12.6 s at 2 MHz; with 64
 iterations, about 99 million cycles, or about 50 s.
 
-The output `uo_out` is registered and holds the escape iteration of the last
-finished pixel, or zero when that pixel remained bounded through all
-iterations.
-It keeps its value while no frame is being rendered. A low `rst_n`
-synchronously clears the coordinates, the scan, the core and the output.
+The pixels are only output through the SPI pixel stream (below), in both
+modes; the dedicated outputs `uo_out` are unused and stay 0. Each pixel is
+16 bits: the escape iteration, or zero when the point remained bounded
+through all iterations. A low `rst_n` synchronously clears the coordinates,
+the scan, the core and the stream.
 
 ### SPI mode
 
-`ui_in[7]` (`SPI_MODE`) selects how the design is controlled: 0 for the
-gamepad (as above), 1 for SPI. In SPI mode the gamepad is ignored, the frame
-registers are written and read over SPI, and the pixels of a frame are
-streamed over SPI (`uo_out` still shows each finished pixel). In gamepad mode
-the SPI port is inactive: writes are ignored and MISO is not driven. The
-registers keep their values across a mode change, so a view found with the
-gamepad can be read over SPI after switching. Change the mode only while no
-frame is rendering.
+`ui_in[7]` (`SPI_MODE`) selects what controls the view: 0 for the gamepad (as
+above), 1 for SPI. In SPI mode the gamepad is ignored and the frame registers
+are written over SPI. In gamepad mode SPI writes are ignored. In both modes
+every register can be read over SPI and the pixels are streamed over SPI.
+The registers keep their values across a mode change, so a view found with
+the gamepad can be read over SPI after switching. Change the mode only while
+no frame is rendering.
 
 The SPI slave (`src/spi_slave.v`) uses the Pmod SPI pinout on the
 bidirectional pins: `uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]`
@@ -93,39 +92,44 @@ and dummy bytes and during writes.
 | 0 | `cx` | Frame centre, real part, signed Q4.28 |
 | 1 | `cy` | Frame centre, imaginary part, signed Q4.28 |
 | 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset) |
-| 3 | `max_iter` | Escape iterations, bits 7:0 (16 after reset). Writing 0 stores 1 and 255 stores 254 |
+| 3 | `max_iter` | Escape iterations, bits 15:0 (16 after reset). Writing 0 stores 1 and 0xFFFF stores 0xFFFE |
 | 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset) |
 | 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset) |
 | 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 8) |
 | 7 | `stream` | Read only: pixel stream |
 
 Writing any of registers 0 to 5 stops a running frame, as the gamepad
-buttons do; write `ctrl` = 1 to render with the new values. A start clears
+buttons do; write `ctrl` = 1 to render with the new values. Writes only act
+in SPI mode. A start clears
 the stream, and a pixel that was still running from an earlier frame is
 dropped, so the stream after a start begins with the new frame's first pixel.
 
-Reading address 7 (command `0x87`, then the dummy byte) returns one pixel per
-byte, in scan order, for as long as CS_N stays low. Each byte is the escape
-iteration of a pixel, or 0 for a pixel that stayed bounded, exactly as
-`uo_out` shows it. 0xFF means no pixel was ready yet; since `max_iter` is at
-most 254 it is never a pixel value, and the next byte tries again. Finished
-pixels wait in an 8-entry FIFO. A new pixel only starts when there is room
-for its result, so a slow reader pauses the frame instead of losing pixels.
-A pixel only leaves the FIFO once its byte has been sent completely; one that
-was being sent when CS_N went high is sent again by the next stream read. The
-master can either read fixed-size blocks and drop the 0xFF bytes, or read
-`ctrl` and then read exactly as many pixels as bits 11:8 say are ready.
+Reading address 7 (command `0x87`, then the dummy byte) returns two bytes
+per pixel (16 bits, MSB first), in scan order, for as long as CS_N stays low.
+Each pixel is the escape iteration, or 0 for a pixel that stayed bounded.
+0xFFFF means no pixel was ready yet; since `max_iter` is at most 0xFFFE it
+is never a pixel value, and the next two bytes try again. Finished pixels
+wait in an 8-entry FIFO. A new pixel only starts when there is room for its
+result, so a slow reader (or none) pauses the frame instead of losing
+pixels. A pixel only leaves the FIFO once both of its bytes have been sent;
+one that was being sent when CS_N went high is sent again, from its high
+byte, by the next stream read, so read whole pixels (an even number of
+bytes). The master can either read fixed-size blocks and drop the 0xFFFF
+words, or read `ctrl` and then read exactly as many pixels as bits 11:8 say
+are ready.
 
 ## How to test
 
 ### Gamepad mode (`ui_in[7]` = 0)
 
 Connect the Gamepad Pmod to the input Pmod header with a controller in port 1,
-and run the design at its 2 MHz clock. After reset `uo_out` is 0 and nothing is
-rendered. Press Start: after 467 clock cycles `uo_out` shows the first pixel,
-at (-2.0, -1.2), and then a new pixel every 65 cycles. Move the centre with the
-D-pad, zoom with X (in) and B (out), change the iterations with A (double) and
-Y (halve), and press Start again to render the new view.
+and an SPI master to `uio[3:0]` to read the pixels (as in SPI mode below,
+but without writing any registers). After reset nothing is rendered. Press
+Start: the first pixel, at (-2.0, -1.2), is ready about 467 clock cycles
+later, and then a new pixel every 65 cycles while the master keeps reading
+the stream. Move the centre with the D-pad, zoom with X (in) and B (out),
+change the iterations with A (double) and Y (halve), and press Start again
+to render the new view.
 
 ### SPI mode (`ui_in[7]` = 1)
 
@@ -146,11 +150,13 @@ def write(addr, *values):
     cs(1)
 
 def read_stream(n):
+    """Read n stream words; return the pixels (0xFFFF filler dropped)."""
     cs(0)
     spi.write(b"\x87\x00")             # Stream read command and dummy byte.
-    data = spi.read(n)
+    data = spi.read(2 * n)
     cs(1)
-    return bytes(b for b in data if b != 0xFF)
+    words = (int.from_bytes(data[i:i + 2], "big") for i in range(0, 2 * n, 2))
+    return [w for w in words if w != 0xFFFF]
 
 def q4_28(x):
     return round(x * (1 << 28)) & 0xFFFFFFFF
@@ -158,9 +164,9 @@ def q4_28(x):
 # 320 x 240 pixels centred on -0.5 + 0i, step 0.01, 64 iterations, then start.
 write(0, q4_28(-0.5), 0, q4_28(0.01), 64, 320, 240)
 write(6, 1)
-pixels = bytearray()
+pixels = []
 while len(pixels) < 320 * 240:
-    pixels += read_stream(256)
+    pixels += read_stream(128)
 ```
 
 ## External hardware
@@ -170,4 +176,4 @@ with an SNES-style controller, on the input Pmod (`ui_in[4]` latch, `ui_in[5]`
 clock, `ui_in[6]` data), for gamepad mode. For SPI mode, an SPI master (for
 example the RP2040 on the Tiny Tapeout demo board) on the bidirectional Pmod
 (`uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]` SCK), and `ui_in[7]`
-high.
+high. The SPI master is needed in gamepad mode too, to read the pixels.

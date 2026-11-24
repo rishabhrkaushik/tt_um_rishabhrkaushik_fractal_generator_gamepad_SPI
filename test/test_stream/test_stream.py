@@ -3,8 +3,8 @@
 """Record the iteration stream of full frames, without checking it.
 
 Renders the 800 x 480 frames listed in FRAMES, each after its reset, D-pad,
-X/B (step) and A/Y (escape iterations) presses, and only samples uo_out for
-every pixel (nothing is checked against a model). The frames are saved to
+X/B (step) and A/Y (escape iterations) presses, and only records the SPI
+pixel stream (nothing is checked against a model). The frames are saved to
 mandelbrot_frames.npz in this directory; view them with view_frames.py.
 
 Run from the test/ directory, which uses test/Makefile and test/tb.v:
@@ -14,7 +14,9 @@ Run from the test/ directory, which uses test/Makefile and test/tb.v:
     python test_stream/view_frames.py
 
 A frame takes about 4 * iterations + 1 cycles per pixel, so a 64-iteration
-frame takes about 4 times as long as a 16-iteration one.
+frame takes about 4 times as long as a 16-iteration one. The stream is read
+in the background by a bit-banged SPI master, paced to about 4 pixels per
+read.
 
 Set STREAM_FILE to save somewhere else.
 """
@@ -23,13 +25,11 @@ import os
 
 import cocotb
 import numpy as np
-from cocotb.triggers import FallingEdge, Timer
 
 # Helpers shared with the checking test, test/test.py (the simulator runs in
 # test/, which is on the module path). Only helpers are imported, so cocotb
 # does not also discover and run test_full_frames from this module.
 from test import (
-    CLOCK_PERIOD_NS,
     HEIGHT,
     ITER_MAX,
     ITER_MIN,
@@ -40,14 +40,13 @@ from test import (
     STEP_MIN,
     WIDTH,
     GamepadPmod,
-    cycles_per_result,
-    first_result_edges,
+    frame_cycles,
     is_rtl,
     move_to,
-    result_edge,
     rising_then_settle,
     signed_value,
     start_and_reset,
+    stream_reader,
 )
 
 STREAM_FILE = os.environ.get(
@@ -132,44 +131,28 @@ async def reset(dut):
 
 
 async def capture_frame(dut, pad, max_iter):
-    """Press Start and return uo_out for every pixel as a HEIGHT x WIDTH array.
+    """Press Start and return the streamed pixels as a HEIGHT x WIDTH array.
 
-    max_iter is the design's current escape iterations, which set the timing.
-    Row 0 is the lowest imaginary value; x increases along a row.
+    max_iter is the design's current escape iterations, which set the pace of
+    the stream reader. Row 0 is the lowest imaginary value; x increases along
+    a row.
     """
-    await pad.send({"start"})
-    # send() returns just after a rising edge; call that edge 0 and sit on
-    # falling edges from here on, "edges" rising edges after edge 0.
-    await FallingEdge(dut.clk)
-    edges = 0
-    if is_rtl(dut):
-        # The sampling below relies on this timing, so make sure it holds.
-        while not int(dut.user_project.core_done.value):
-            await rising_then_settle(dut)
-            edges += 1
-        await rising_then_settle(dut)
-        edges += 1
-        assert edges == first_result_edges(max_iter), edges
-
-    stream = np.zeros(WIDTH * HEIGHT, dtype=np.uint8)
-    for index in range(WIDTH * HEIGHT):
-        # Middle of the edges this result is held on uo_out.
-        target = (result_edge(index, max_iter)
-                  + cycles_per_result(max_iter) // 2)
-        await Timer((target - edges) * CLOCK_PERIOD_NS, unit="ns")
-        edges = target
-        stream[index] = int(dut.uo_out.value)
-        if index % (WIDTH * 48) == WIDTH * 48 - 1:
-            dut._log.info("  rows 0..%d captured", index // WIDTH)
-
-    await pad.send(())  # Release Start.
-    return stream.reshape(HEIGHT, WIDTH)
+    reader = stream_reader(dut, max_iter)
+    await pad.press("start")
+    rows = 48
+    for done in range(rows, HEIGHT + 1, rows):
+        await reader.wait_for(done * WIDTH,
+                              2 * frame_cycles(WIDTH, rows, max_iter))
+        dut._log.info("  rows 0..%d captured", done - 1)
+    await reader.stop()
+    assert len(reader.pixels) == WIDTH * HEIGHT, len(reader.pixels)
+    return np.array(reader.pixels, dtype=np.uint16).reshape(HEIGHT, WIDTH)
 
 
 def save(frames, centres, steps, labels, iterations):
     np.savez_compressed(
         STREAM_FILE,
-        frames=np.stack(frames),           # (n, HEIGHT, WIDTH) uint8 uo_out
+        frames=np.stack(frames),           # (n, HEIGHT, WIDTH) uint16 pixels
         centres=np.array(centres) / (1 << 28),  # (n, 2) cx, cy as floats
         steps=np.array(steps) / (1 << 28),  # (n,) distance between pixels
         labels=np.array(labels),           # (n,) what changed before a frame
@@ -179,7 +162,7 @@ def save(frames, centres, steps, labels, iterations):
 
 @cocotb.test()
 async def test_stream_frames(dut):
-    """Render the frames in FRAMES and save the uo_out stream of each."""
+    """Render the frames in FRAMES and save the pixel stream of each."""
     pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
     await start_and_reset(dut)
     await rising_then_settle(dut)

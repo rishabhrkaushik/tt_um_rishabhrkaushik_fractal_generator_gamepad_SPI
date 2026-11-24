@@ -36,14 +36,14 @@ pinout:
   ui[7]: "SPI_MODE"
 
   # Outputs
-  uo[0]: "ITERATION[0]"
-  uo[1]: "ITERATION[1]"
-  uo[2]: "ITERATION[2]"
-  uo[3]: "ITERATION[3]"
-  uo[4]: "ITERATION[4]"
-  uo[5]: "ITERATION[5]"
-  uo[6]: "ITERATION[6]"
-  uo[7]: "ITERATION[7]"
+  uo[0]: ""
+  uo[1]: ""
+  uo[2]: ""
+  uo[3]: ""
+  uo[4]: ""
+  uo[5]: ""
+  uo[6]: ""
+  uo[7]: ""
 
   # Bidirectional pins
   uio[0]: "SPI_CS_N"

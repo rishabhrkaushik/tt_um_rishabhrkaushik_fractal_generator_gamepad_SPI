@@ -17,12 +17,12 @@ module tt_um_example (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // Control mode, from ui_in[7] (synchronized): 0 = gamepad, results on
-  // uo_out; 1 = SPI, registers written and pixels streamed over SPI. In SPI
-  // mode the gamepad is ignored; in gamepad mode SPI is inactive (writes are
-  // ignored and MISO is not driven). Registers keep their values across a
-  // mode change, so a view found with the gamepad can be read over SPI.
-  // Change it only while no frame is rendering.
+  // Control mode, from ui_in[7] (synchronized): 0 = gamepad, 1 = SPI. It only
+  // selects what controls the view: in gamepad mode SPI writes are ignored,
+  // in SPI mode gamepad presses are. In both modes the pixels are only output
+  // through the SPI stream, and every register can be read over SPI.
+  // Registers keep their values across a mode change. Change it only while
+  // no frame is rendering.
   reg [1:0] mode_sync;
   wire spi_mode = mode_sync[1];
 
@@ -80,16 +80,18 @@ module tt_um_example (
   //   0 cx        signed Q4.28 frame centre, real part
   //   1 cy        signed Q4.28 frame centre, imaginary part
   //   2 step      signed Q4.28 distance between pixels
-  //   3 max_iter  escape iterations, bits 7:0; writes of 0 store 1 and 255
-  //               store 254 (so 0xFF never appears as a pixel value)
+  //   3 max_iter  escape iterations, bits 15:0; writes of 0 store 1 and
+  //               0xFFFF store 0xFFFE (so 0xFFFF never appears as a pixel)
   //   4 width     bits 9:0
   //   5 height    bits 8:0
   //   6 ctrl      write bit 0: 1 starts a frame (clears the stream), 0 stops
   //               it. Read: bit 0 busy (frame or its last pixel still
   //               running), bit 1 SPI mode, bits 11:8 pixels in the stream
   //               FIFO.
-  //   7 stream    read only: one pixel per byte, 0xFF when none is ready.
+  //   7 stream    read only: 16 bits (2 bytes, MSB first) per pixel, 0xFFFF
+  //               when none is ready.
   // Writes to registers 0..5 stop a running frame, like gamepad changes.
+  // Writes only act in SPI mode; reads (including the stream) work in both.
   wire        spi_req_toggle;
   wire        spi_req_write;
   wire [2:0]  spi_req_addr;
@@ -129,9 +131,9 @@ module tt_um_example (
   wire wr_hght  = spi_wr && spi_req_addr == 3'd5;
   wire wr_ctrl  = spi_wr && spi_req_addr == 3'd6;
   wire spi_param_wr = spi_wr && spi_req_addr <= 3'd5;
-  wire [7:0] wr_iter_value = spi_wr_data[7:0] == 8'd0   ? 8'd1   :
-                             spi_wr_data[7:0] == 8'hff ? 8'hfe :
-                             spi_wr_data[7:0];
+  wire [15:0] wr_iter_value = spi_wr_data[15:0] == 16'd0     ? 16'd1     :
+                              spi_wr_data[15:0] == 16'hffff ? 16'hfffe :
+                              spi_wr_data[15:0];
 
   // Coordinate increment, signed Q4.28, round(0.005 * 2^28) after reset. It
   // is both the distance cx/cy move per D-pad press and the distance between
@@ -148,16 +150,17 @@ module tt_um_example (
                                  step_double ? step <<< 1 : step;
 
   // Escape iterations per pixel, 16 after reset. A doubles it and Y halves it,
-  // one press at a time, within 1 .. 128 (always a power of two); a press that
-  // would leave that range does nothing. A and Y in the same report cancel
-  // out. The core reads it when it starts a pixel.
-  reg [7:0] max_iter;
-  wire iter_double = a_pressed && !y_pressed && !max_iter[7];
+  // one press at a time, within 1 .. 32768 (always a power of two, unless SPI
+  // set another value); a press that would leave that range, or halve an odd
+  // value, does nothing. A and Y in the same report cancel out. The core
+  // reads it when it starts a pixel.
+  reg [15:0] max_iter;
+  wire iter_double = a_pressed && !y_pressed && !max_iter[15];
   wire iter_halve  = y_pressed && !a_pressed && !max_iter[0];
   wire iter_change = iter_double || iter_halve;
-  wire [7:0] max_iter_next = wr_iter     ? wr_iter_value :
-                             iter_double ? max_iter << 1 :
-                             iter_halve  ? max_iter >> 1 : max_iter;
+  wire [15:0] max_iter_next = wr_iter     ? wr_iter_value :
+                              iter_double ? max_iter << 1 :
+                              iter_halve  ? max_iter >> 1 : max_iter;
 
   // Frame size in pixels.
   reg [9:0] width;
@@ -214,18 +217,18 @@ module tt_um_example (
   wire core_busy;
   wire core_done;
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
-  // takes 1 load cycle + 4 * max_iter iteration cycles. In SPI mode a pixel
-  // only starts if the stream FIFO will have room for its result, so the
-  // frame waits for a slow SPI master instead of losing pixels.
+  // takes 1 load cycle + 4 * max_iter iteration cycles. A pixel only starts
+  // if the stream FIFO will have room for its result, so the frame waits for
+  // a slow SPI master instead of losing pixels.
   wire fifo_room;
-  wire core_start = state == RENDER && !core_busy && (!spi_mode || fifo_room);
+  wire core_start = state == RENDER && !core_busy && fifo_room;
 
   always @(posedge clk) begin
     if (!rst_n) begin
       step <= 32'sd1342177;
       width <= 10'd800;
       height <= 9'd480;
-      max_iter <= 8'd16;
+      max_iter <= 16'd16;
       mode_sync <= 2'b0;
       req_sync <= 3'b0;
       pad_prev <= 9'b0;
@@ -298,7 +301,7 @@ module tt_um_example (
   // (rounding toward minus infinity).
   wire signed [15:0] px = px_q4_28[31:16];
   wire signed [15:0] py = py_q4_28[31:16];
-  wire [7:0] iteration_count;
+  wire [15:0] iteration_count;
   wire escaped;
 
   mandelbrot_core core (
@@ -315,30 +318,19 @@ module tt_um_example (
   );
 
   // Points that do not escape are black, regardless of their iteration count.
-  wire [7:0] pixel = escaped ? iteration_count : 8'd0;
+  wire [15:0] pixel = escaped ? iteration_count : 16'd0;
 
-  // Hold the last finished result on the outputs while the next point runs
-  // (in both modes).
-  reg [7:0] result;
-  always @(posedge clk) begin
-    if (!rst_n) begin
-      result <= 8'd0;
-    end else if (core_done) begin
-      result <= pixel;
-    end
-  end
-
-  // Stream FIFO (SPI mode only; held empty in gamepad mode). A frame start
-  // clears it, and the result of a pixel that was still running when the
-  // frame (re)started is dropped, so a stream read after a start returns that
+  // Stream FIFO, the only pixel output (both modes). A frame start clears
+  // it, and the result of a pixel that was still running when the frame
+  // (re)started is dropped, so a stream read after a start returns that
   // frame's pixels from the first one.
   localparam [3:0] FIFO_DEPTH = 4'd8;
-  reg [7:0] fifo_mem [0:7];
+  reg [15:0] fifo_mem [0:7];
   reg [2:0] fifo_rd;
   reg [2:0] fifo_wr;
   reg [3:0] fifo_count;
   reg       drop_pixel;  // The running pixel belongs to an abandoned frame.
-  reg       rd_valid;    // spi_rd_data[31:24] is a FIFO entry (not 0xFF).
+  reg       rd_valid;    // spi_rd_data[31:16] is a FIFO entry (not 0xFFFF).
   reg       taken;       // The FIFO head was loaded for sending, but is not
                          // yet known to have been sent.
 
@@ -346,16 +338,20 @@ module tt_um_example (
   // pixel started now always has a free entry when it finishes.
   assign fifo_room = fifo_count + {3'd0, core_done} < FIFO_DEPTH;
 
-  // Stream requests. The SPI side loads the byte in spi_rd_data for sending
-  // (take) and, one byte later, confirms it was sent (pop). So entry 0 may be
-  // "taken" while spi_rd_data already holds entry 1. A fetch (the start of a
-  // stream read) forgets an unconfirmed take, so a byte that was loaded but
-  // never sent before CS_N went high is sent again. 0xFF filler is never
-  // taken or popped.
+  // Stream requests, per 16-bit pixel. The SPI side loads both bytes of the
+  // pixel in spi_rd_data for sending (take, after loading the low byte) and,
+  // one byte later, confirms it was sent (pop, after loading the high byte
+  // of the next pixel). So entry 0 may be "taken" while spi_rd_data already
+  // holds entry 1. A pop does not reload spi_rd_data: the SPI side has
+  // already loaded that pixel's high byte, and its low byte must match. A
+  // fetch (the start of a stream read) forgets an unconfirmed take, so a
+  // pixel that was loaded but not completely sent before CS_N went high is
+  // sent again. 0xFFFF filler is never taken or popped.
   wire stream_req = spi_rd && spi_req_addr == 3'd7;
-  wire fifo_pop   = stream_req && spi_req_pop && taken;
+  wire stream_pop = stream_req && spi_req_pop;
+  wire fifo_pop   = stream_pop && taken;
   wire taken_next = stream_req && spi_req_take && rd_valid;
-  wire fifo_push  = spi_mode && core_done && !drop_pixel && !frame_start;
+  wire fifo_push  = core_done && !drop_pixel && !frame_start;
   wire [3:0] count_after_pop = fifo_count - {3'd0, fifo_pop};
   wire [2:0] head_ptr = fifo_rd + {2'd0, fifo_pop} + {2'd0, taken_next};
   wire head_avail = count_after_pop > {3'd0, taken_next};
@@ -369,7 +365,7 @@ module tt_um_example (
       3'd0:    reg_rd = cx_q4_28;
       3'd1:    reg_rd = cy_q4_28;
       3'd2:    reg_rd = step;
-      3'd3:    reg_rd = {24'd0, max_iter};
+      3'd3:    reg_rd = {16'd0, max_iter};
       3'd4:    reg_rd = {22'd0, width};
       3'd5:    reg_rd = {23'd0, height};
       default: reg_rd = status;  // 3'd7 (stream) is handled separately.
@@ -389,7 +385,8 @@ module tt_um_example (
       else if (core_done) drop_pixel <= 1'b0;
 
       if (stream_req) begin
-        spi_rd_data <= {head_avail ? fifo_mem[head_ptr] : 8'hff, 24'd0};
+        if (!stream_pop)
+          spi_rd_data <= {head_avail ? fifo_mem[head_ptr] : 16'hffff, 16'd0};
       end else if (spi_rd) begin
         spi_rd_data <= reg_rd;
       end
@@ -397,7 +394,7 @@ module tt_um_example (
   end
 
   always @(posedge clk) begin
-    if (!rst_n || !spi_mode || frame_start) begin
+    if (!rst_n || frame_start) begin
       fifo_rd <= 3'd0;
       fifo_wr <= 3'd0;
       fifo_count <= 4'd0;
@@ -408,17 +405,17 @@ module tt_um_example (
       if (fifo_pop) fifo_rd <= fifo_rd + 3'd1;
       fifo_count <= fifo_count + {3'd0, fifo_push} - {3'd0, fifo_pop};
       if (spi_rd) begin
-        rd_valid <= stream_req && head_avail;
+        if (!stream_pop) rd_valid <= stream_req && head_avail;
         taken <= taken_next;
       end
     end
   end
 
-  assign uo_out = result;
-  // MISO drives only in SPI mode while CS_N is low; all other bidirectional
-  // pins are inputs.
+  // The dedicated outputs are unused. MISO drives only while CS_N is low;
+  // all other bidirectional pins are inputs.
+  assign uo_out  = 8'd0;
   assign uio_out = {5'b0, spi_miso, 2'b0};
-  assign uio_oe  = {5'b0, spi_mode && !uio_in[0], 2'b0};
+  assign uio_oe  = {5'b0, !uio_in[0], 2'b0};
 
   wire _unused = &{ena, ui_in[3:0], uio_in[7:4], uio_in[2], 1'b0};
 

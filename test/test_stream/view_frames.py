@@ -9,7 +9,7 @@ Space shows the next frame (wrapping to the first after the last); q closes.
 --save writes frame_1.png, frame_2.png, ... (default: next to the .npz file)
 without opening a window, for when no working display is available; open them
 in the editor. -n N starts the numbering at frame_N.png instead.
-Each pixel is the uo_out value the RTL produced: the escape iteration, or 0 for
+Each pixel is the stream value the RTL produced: the escape iteration, or 0 for
 points that never escape (drawn black).
 """
 
@@ -32,7 +32,7 @@ BLUE_RAMP = ["#0d366b", "#104281", "#184f95", "#1c5cab", "#256abf", "#2a78d6",
 
 
 def make_colormap(max_iteration):
-    """Colour for each uo_out value 0..max_iteration."""
+    """Colour for each pixel value 0..max_iteration."""
     # Interpolated, so every iteration count gets its own shade.
     ramp = LinearSegmentedColormap.from_list("blue", BLUE_RAMP)
     colours = ["#000000"] + [ramp(i / max(max_iteration - 1, 1))
@@ -108,7 +108,7 @@ def main():
     ax.set_xlabel("Re(c)")
     ax.set_ylabel("Im(c)")
     bar = fig.colorbar(image, ax=ax, shrink=0.8)
-    bar.set_label("Escape iteration (uo_out)")
+    bar.set_label("Escape iteration")
     # Key hint for the window only; saved PNGs leave it out.
     fig.text(0.5, 0.01, "Space: next frame    q: quit", ha="center",
              color="#666666", visible=args.save is None)

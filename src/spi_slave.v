@@ -20,8 +20,11 @@
 //                the next address after each 4 bytes.
 //   read         1 dummy byte, then 4 data bytes per register, MSB first,
 //                with the same auto-increment.
-//   stream read  address 7: 1 dummy byte, then one pixel per byte; the
-//                address does not advance.
+//   stream read  address 7: 1 dummy byte, then 2 bytes per 16-bit pixel,
+//                MSB first; the address does not advance. A pixel only
+//                counts as sent once both of its bytes have been clocked
+//                out, so a transaction that ends part way through a pixel
+//                gets that whole pixel again on the next stream read.
 // MISO is 0 during the command and dummy bytes and during writes.
 //
 // Clock domain crossing: every register access is handed to the clk domain
@@ -43,12 +46,12 @@ module spi_slave (
     output reg         req_toggle, // Changes once per request.
     output reg         req_write,  // 1: write wr_data to req_addr.
     output reg  [2:0]  req_addr,   // Register to write, or to load into rd_data.
-    output reg         req_take,   // Stream: the byte in rd_data was loaded
-                                   // to be sent next (0: just fetch it).
-    output reg         req_pop,    // Stream: the previous stream byte has been
-                                   // sent completely.
+    output reg         req_take,   // Stream: the pixel in rd_data was loaded
+                                   // (both bytes) to be sent; fetch the next.
+    output reg         req_pop,    // Stream: the previous stream pixel has
+                                   // been sent completely (rd_data is kept).
     output reg  [31:0] wr_data,
-    input  wire [31:0] rd_data     // Stream reads use bits 31:24.
+    input  wire [31:0] rd_data     // Stream reads use bits 31:16.
 );
   localparam [2:0] ADDR_STREAM = 3'd7;
 
@@ -61,8 +64,9 @@ module spi_slave (
   reg       in_cmd;    // The current byte is the command.
   reg       is_read;
   reg [2:0] addr;      // Register being transferred.
-  reg [1:0] byte_idx;  // Byte of that register (0 = MSB).
-  reg       sending_stream;  // The byte being sent is a stream byte.
+  reg [1:0] byte_idx;  // Byte of that register or stream pixel (0 = MSB).
+  reg       sending_stream;  // A stream pixel has been loaded completely in
+                             // this transaction.
   reg       miso_q;
 
   wire [7:0] rx_byte  = {rx, mosi};  // Complete byte on its 8th rising edge.
@@ -105,11 +109,14 @@ module spi_slave (
           // tx shifts in zeros, so a read sends a 0 dummy byte next.
         end else if (is_read) begin
           // The byte loaded here goes out during the next byte. rd_data was
-          // requested 8 SCK periods ago (on the command byte or the previous
-          // register's last byte, or the previous stream byte).
+          // requested 8 SCK periods ago (on the command byte, the previous
+          // register's last byte, or the previous stream pixel's low byte).
+          // A stream pixel is byte_idx 0 (high byte) and 1 (low byte).
           tx <= rd_byte;
-          sending_stream <= stream;
-          if (!stream) begin
+          if (stream) begin
+            byte_idx <= {1'b0, ~byte_idx[0]};
+            if (byte_idx[0]) sending_stream <= 1'b1;
+          end else begin
             byte_idx <= byte_idx + 2'd1;
             if (reg_done) addr <= addr_inc;
           end
@@ -140,16 +147,26 @@ module spi_slave (
           req_pop    <= 1'b0;
         end
       end else if (is_read) begin
-        if (stream) begin
-          // A stream byte was just loaded to be sent next; the byte that
-          // has just finished (if it was a stream byte) has been sent. The
-          // loaded byte is only confirmed by the next request, so a byte
-          // still unsent when CS_N rises is sent again by the next read.
+        if (stream && byte_idx[0]) begin
+          // The low byte of a pixel was just loaded: the whole pixel is
+          // taken, fetch the next one. The taken pixel is only confirmed
+          // by the next request, so a pixel still unsent when CS_N rises is
+          // sent again by the next read.
           req_toggle <= ~req_toggle;
           req_write  <= 1'b0;
           req_addr   <= ADDR_STREAM;
           req_take   <= 1'b1;
-          req_pop    <= sending_stream;
+          req_pop    <= 1'b0;
+        end else if (stream) begin
+          // The high byte of a pixel was just loaded, so the previous pixel
+          // (if any in this transaction) has been sent completely.
+          if (sending_stream) begin
+            req_toggle <= ~req_toggle;
+            req_write  <= 1'b0;
+            req_addr   <= ADDR_STREAM;
+            req_take   <= 1'b0;
+            req_pop    <= 1'b1;
+          end
         end else if (reg_done) begin
           // Last byte of a register taken: fetch the next register.
           req_toggle <= ~req_toggle;
