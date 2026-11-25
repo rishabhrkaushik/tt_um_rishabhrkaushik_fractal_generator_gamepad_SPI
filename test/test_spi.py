@@ -134,6 +134,24 @@ async def test_spi_registers(dut, mode, sck_hz):
     await write_regs(spi, WIDTH_REG, 0xFFFFFC01, 0xFFFFFE02)
     assert await read_regs(spi, WIDTH_REG, 2) == [0x001, 0x002]
 
+    # A zero width or height (also after truncation) stores 1, so the scan
+    # never compares against 0 - 1.
+    for value in [0, 0x400, 0xFFFFFC00]:
+        await write_regs(spi, WIDTH_REG, value, value & ~0x200)
+        assert await read_regs(spi, WIDTH_REG, 2) == [1, 1], hex(value)
+    await write_regs(spi, WIDTH_REG, 1023, 511)
+    assert await read_regs(spi, WIDTH_REG, 2) == [1023, 511]
+
+    # step is clamped to the gamepad's range 1 .. 2^30.
+    for value, expected in [(0, 1), (-1, 1), (-0x80000000, 1),
+                            (-STEP, 1), (1, 1), (2, 2), (STEP, STEP),
+                            (0x3FFFFFFF, 0x3FFFFFFF),
+                            (0x40000000, 0x40000000),
+                            (0x40000001, 0x40000000),
+                            (0x7FFFFFFF, 0x40000000)]:
+        await write_regs(spi, STEP_REG, value)
+        assert await read_reg(spi, STEP_REG) == expected, hex(u32(value))
+
     # The stream address is read only, and a burst read that reaches it
     # continues as a stream (no frame: only 0xFFFF filler).
     await write_regs(spi, STREAM, 0x12345678)
@@ -306,6 +324,41 @@ async def test_spi_stream(dut, mode):
         dut, spi, len(expected), 2 * frame_cycles(width, height, max_iter))
     assert pixels == expected
     dut._log.info("1000 iterations: %s", expected)
+
+
+@cocotb.test()
+async def test_spi_param_limits(dut):
+    """Zero sizes render one pixel; a clamped step; frames wrap at +/-8."""
+    spi = await reset_spi(dut)
+    max_iter = 16
+
+    # Width and height 0 store 1: a single pixel at the centre.
+    cx, cy = -201326592, 26843546
+    await configure(spi, cx, cy, STEP, max_iter, 0, 0)
+    assert await read_regs(spi, WIDTH_REG, 2) == [1, 1]
+    await write_regs(spi, CTRL, 1)
+    expected = [expected_pixel(cx, cy, max_iter)]
+    pixels = await collect_by_level(
+        dut, spi, 1, 2 * frame_cycles(1, 1, max_iter))
+    assert pixels == expected
+    await ClockCycles(dut.clk, 100)
+    assert await read_reg(spi, CTRL) == STATUS_SPI_MODE  # Done, nothing left.
+    assert await read_stream(spi, 2) == [NO_PIXEL] * 2
+
+    # A step written as 0x7FFFFFFF is clamped to 2^30 (4.0). With centre
+    # -0.5 - 0.25i the 4 x 4 frame starts at -8.5 - 8.25i, which wraps to
+    # 7.5 + 7.75i, and still passes through -0.5 - 0.25i (in the set).
+    cx, cy, width, height = -(1 << 27), -(1 << 26), 4, 4
+    await configure(spi, cx, cy, 0x7FFFFFFF, max_iter, width, height)
+    assert await read_reg(spi, STEP_REG) == 1 << 30
+    await write_regs(spi, CTRL, 1)
+    coords = frame_pixels(cx, cy, width, height, 1 << 30)
+    assert coords[0] == (15 << 27, 31 << 26), coords[0]
+    expected = [expected_pixel(x, y, max_iter) for x, y in coords]
+    assert 0 in expected and expected[0] == 1, expected
+    pixels = await collect_by_level(
+        dut, spi, len(expected), 2 * frame_cycles(width, height, max_iter))
+    assert pixels == expected
 
 
 @cocotb.test()

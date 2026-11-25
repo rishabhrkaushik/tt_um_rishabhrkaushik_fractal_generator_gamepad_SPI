@@ -24,8 +24,13 @@ would take `step` below 1 or above 2^30 does nothing. A doubles the number of
 escape iterations per pixel and Y halves it, from 16 after reset, within 1 to
 32768 (`max_iter` is a 16-bit register). A press is counted when a button changes from released to pressed, so
 holding a button acts only once. Opposite directions, X and B, or A and Y
-pressed in the same report cancel out, other buttons are ignored, and the
-coordinates wrap around at +/-8.
+pressed in the same report cancel out, and other buttons are ignored.
+
+All coordinate arithmetic is two's-complement Q4.28, so the plane wraps
+around at +/-8 (modulo 16): moving past +8 continues from -8, and a frame
+that extends past either edge continues from the opposite one. Every pixel
+is exactly at cx + (col - width/2) * step, cy + (row - height/2) * step
+(width/2 and height/2 rounded down), taken modulo 16 into [-8, 8).
 
 The gamepad receiver (`src/gamepad_pmod.v`) synchronizes the Pmod's latch,
 clock and data signals to `clk` and shifts in the serial report. It keeps the
@@ -91,10 +96,10 @@ and dummy bytes and during writes.
 |---------|----------|-------------|
 | 0 | `cx` | Frame centre, real part, signed Q4.28 |
 | 1 | `cy` | Frame centre, imaginary part, signed Q4.28 |
-| 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset) |
+| 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset). Writes are clamped to 1 .. 2^30: zero and negative values store 1, larger values store 2^30 |
 | 3 | `max_iter` | Escape iterations, bits 15:0 (16 after reset). Writing 0 stores 1 and 0xFFFF stores 0xFFFE |
-| 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset) |
-| 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset) |
+| 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset). Writing 0 stores 1 |
+| 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset). Writing 0 stores 1 |
 | 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 4) |
 | 7 | `stream` | Read only: pixel stream |
 

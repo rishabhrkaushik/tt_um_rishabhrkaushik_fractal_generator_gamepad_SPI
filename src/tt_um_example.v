@@ -79,11 +79,13 @@ module tt_um_example (
   // Register map (32 bits each, MSB first):
   //   0 cx        signed Q4.28 frame centre, real part
   //   1 cy        signed Q4.28 frame centre, imaginary part
-  //   2 step      signed Q4.28 distance between pixels
+  //   2 step      signed Q4.28 distance between pixels; writes are clamped
+  //               to 1 .. 2^30 (zero and negative values store 1), the
+  //               range the gamepad keeps it in
   //   3 max_iter  escape iterations, bits 15:0; writes of 0 store 1 and
   //               0xFFFF store 0xFFFE (so 0xFFFF never appears as a pixel)
-  //   4 width     bits 9:0
-  //   5 height    bits 8:0
+  //   4 width     bits 9:0; writes of 0 store 1
+  //   5 height    bits 8:0; writes of 0 store 1
   //   6 ctrl      write bit 0: 1 starts a frame (clears the stream), 0 stops
   //               it. Read: bit 0 busy (frame or its last pixel still
   //               running), bit 1 SPI mode, bits 11:8 pixels in the stream
@@ -134,18 +136,31 @@ module tt_um_example (
   wire [15:0] wr_iter_value = spi_wr_data[15:0] == 16'd0     ? 16'd1     :
                               spi_wr_data[15:0] == 16'hffff ? 16'hfffe :
                               spi_wr_data[15:0];
+  // A step of 0 would render every pixel at the centre and a negative one a
+  // mirrored frame, so writes saturate to the gamepad's 1 .. 2^30 instead.
+  wire wr_step_low  = spi_wr_data[31] || spi_wr_data[30:0] == 31'd0;
+  wire wr_step_high = spi_wr_data[30] && spi_wr_data[29:0] != 30'd0;
+  wire signed [31:0] wr_step_value = wr_step_low  ? 32'sd1 :
+                                     wr_step_high ? 32'sh40000000 :
+                                     spi_wr_data;
+  // A size of 0 would make the "last column/row" compare against -1 and
+  // scan 1024 columns or 512 rows, so writes of 0 store 1.
+  wire [9:0] wr_width_value = spi_wr_data[9:0] == 10'd0 ? 10'd1 :
+                              spi_wr_data[9:0];
+  wire [8:0] wr_hght_value  = spi_wr_data[8:0] == 9'd0 ? 9'd1 :
+                              spi_wr_data[8:0];
 
   // Coordinate increment, signed Q4.28, round(0.005 * 2^28) after reset. It
   // is both the distance cx/cy move per D-pad press and the distance between
   // pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
   // time. It stays within 1 .. 2^30 so it never reaches zero or turns
-  // negative; a press that would leave that range does nothing. X and B in the
-  // same report cancel out.
+  // negative; a press that would leave that range does nothing, and SPI
+  // writes are clamped to it. X and B in the same report cancel out.
   reg signed [31:0] step;
   wire step_halve  = x_pressed && !b_pressed && step[31:1] != 31'd0;
   wire step_double = b_pressed && !x_pressed && !step[30];
   wire step_change = step_halve || step_double;
-  wire signed [31:0] step_next = wr_step     ? spi_wr_data :
+  wire signed [31:0] step_next = wr_step     ? wr_step_value :
                                  step_halve  ? step >>> 1 :
                                  step_double ? step <<< 1 : step;
 
@@ -162,13 +177,21 @@ module tt_um_example (
                               iter_double ? max_iter << 1 :
                               iter_halve  ? max_iter >> 1 : max_iter;
 
-  // Frame size in pixels.
+  // Frame size in pixels, 1 .. 1023 x 1 .. 511 (SPI writes of 0 store 1).
   reg [9:0] width;
   reg [8:0] height;
 
   // Centre of the frame, signed Q4.28. Both start at 0 + 0i. Up/down move cy
-  // and right/left move cx by one step (one pixel) per press. Values wrap at
-  // +/-8. Opposite presses in the same report cancel out.
+  // and right/left move cx by one step (one pixel) per press. Opposite presses
+  // in the same report cancel out. Every value written over SPI is a valid
+  // Q4.28 coordinate in [-8, 8).
+  //
+  // All coordinate arithmetic (cx/cy moves and the frame scan below) is
+  // two's-complement modulo 16: the plane wraps from just below +8 to -8
+  // and vice versa, so a frame that extends past +/-8 continues from the
+  // opposite edge. Pixel (col, row) is always exactly
+  // ((cx + (col - width/2) * step) mod 16, (cy + (row - height/2) * step)
+  // mod 16), mapped into [-8, 8).
   reg signed [31:0] cx_q4_28;
   reg signed [31:0] cy_q4_28;
   wire move_x = right_pressed != left_pressed;
@@ -187,7 +210,9 @@ module tt_um_example (
 
   // Frame scan. Pressing Start renders width x height pixels, row by row, from
   // (cx - width/2 * step, cy - height/2 * step) up to
-  // (cx + (width/2 - 1) * step, cy + (height/2 - 1) * step): x increases along
+  // (cx + (width/2 - 1) * step, cy + (height/2 - 1) * step), modulo 16 as
+  // described above (width/2 rounds down, so an odd size ends at
+  // + width/2 * step instead). x increases along
   // a row, y increases from row to row. When the frame is finished, or cx/cy,
   // step or max_iter change, the scan stops and waits for the next Start
   // press. Start during a frame restarts it; Start together with an X/B/A/Y
@@ -252,8 +277,8 @@ module tt_um_example (
       max_iter <= max_iter_next;
       cx_q4_28 <= cx_next;
       cy_q4_28 <= cy_next;
-      if (wr_width) width <= spi_wr_data[9:0];
-      if (wr_hght) height <= spi_wr_data[8:0];
+      if (wr_width) width <= wr_width_value;
+      if (wr_hght) height <= wr_hght_value;
 
       if (frame_start) begin
         // Start wins over a move in the same report: render the new centre.
