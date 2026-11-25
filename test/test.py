@@ -45,7 +45,10 @@ ROW_SETUP_CYCLES = WIDTH // 2 + 2
 def frame_cycles(width, height, max_iteration=MAX_ITERATION):
     """Cycles to render a frame when the stream reader keeps up."""
     row_gap = max(width // 2 + 2, cycles_per_result(max_iteration))
-    return height * row_gap + width * height * cycles_per_result(max_iteration)
+    # Before the first row, py is moved down height / 2 steps (+1 cycle).
+    first_row = height // 2 + 1
+    return (first_row + height * row_gap +
+            width * height * cycles_per_result(max_iteration))
 
 
 def stream_reader(dut, max_iteration=MAX_ITERATION):
@@ -410,7 +413,7 @@ class PixelMonitor:
 
     def __init__(self, dut, max_iteration=MAX_ITERATION):
         self.dut = dut
-        self.started = []  # (cx, cy) Q4.12 inputs latched by the core.
+        self.started = []  # (cx, cy) Q4.12 core inputs when a pixel starts.
         self.reader = stream_reader(dut, max_iteration)
         self._task = cocotb.start_soon(self._run())
 
@@ -607,9 +610,7 @@ async def test_core(dut):
         dut.core_start.value = 1
         await rising_then_settle(dut)
         dut.core_start.value = 0
-        # Inputs are latched on start; changing them mid-run has no effect.
-        dut.core_cx.value = q4_12(-8.0)
-        dut.core_cy.value = q4_12(-8.0)
+        # The inputs are not latched: they stay unchanged during the run.
 
         # Exactly 4 * MAX_ITERATION cycles from start to done, regardless of
         # escape.
@@ -816,8 +817,8 @@ async def test_max_iteration(dut):
     check_iter(iters)
 
     # Standalone core: every point runs all max_iteration iterations, exactly
-    # 4 cycles each, whether it escapes or not. The core latches max_iteration
-    # at start, so changing the input during a point has no effect on it.
+    # 4 cycles each, whether it escapes or not. The core does not latch
+    # max_iteration, so it is held during each point (see below for a change).
     # -0.75 + 0.01i escapes after more than 255 iterations.
     deep = (-0.75, 0.01)
     assert 255 < mandelbrot_model(round(deep[0] * Q_SCALE),
@@ -832,15 +833,37 @@ async def test_max_iteration(dut):
         dut.core_start.value = 1
         await rising_then_settle(dut)
         dut.core_start.value = 0
-        dut.core_max_iteration.value = 16 if n != 16 else 64
-        for _ in range(4 * n):
+        for i in range(4 * n):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
+            # last marks the final cycle (phase 3 of iteration n).
+            assert int(dut.core_last.value) == (i == 4 * n - 1)
             await rising_then_settle(dut)
         assert int(dut.core_done.value) == 1
+        assert int(dut.core_last.value) == 0
         actual = (int(dut.core_iteration_count.value),
                   bool(int(dut.core_escaped.value)))
         assert actual == expected, ((n, cx, cy), actual, expected)
+
+    # Lowering max_iteration during a point ends it after the first iteration
+    # that reaches the new limit (here iteration 11 of a bounded point, after
+    # 10 full iterations with max_iteration 64), so it never runs past it.
+    dut.core_cx.value = q4_12(0.0)
+    dut.core_cy.value = q4_12(0.0)
+    dut.core_max_iteration.value = 64
+    dut.core_start.value = 1
+    await rising_then_settle(dut)
+    dut.core_start.value = 0
+    await rising_then_settle(dut, 4 * 10)
+    dut.core_max_iteration.value = 5
+    for i in range(4):
+        assert int(dut.core_busy.value) == 1
+        assert int(dut.core_done.value) == 0
+        assert int(dut.core_last.value) == (i == 3)
+        await rising_then_settle(dut)
+    assert int(dut.core_done.value) == 1
+    assert int(dut.core_busy.value) == 0
+    assert not int(dut.core_escaped.value)
     dut.core_max_iteration.value = MAX_ITERATION
 
     # Small frame at -0.75 + 0.1i (the neck between the main cardioid and
@@ -937,14 +960,10 @@ def reset_values(dut):
         "cx_q4_28": (top.cx_q4_28, 0),
         "cy_q4_28": (top.cy_q4_28, 0),
         "state": (top.state, 0),  # IDLE
-        "x_cnt": (top.x_cnt, 0),
-        "y_cnt": (top.y_cnt, 0),
-        "setup_y": (top.setup_y, 0),
-        "px_q4_28": (top.px_q4_28, 0),
-        "py_q4_28": (top.py_q4_28, 0),
+        # x_cnt, y_cnt, setup_y, px_q4_28 and py_q4_28 have no reset (a frame
+        # start loads them), nor has spi_rd_data (a read request loads it).
         "mode_sync": (top.mode_sync, 0),
         "req_sync": (top.req_sync, 0),
-        "spi_rd_data": (top.spi_rd_data, 0),
         "fifo_rd": (top.fifo_rd, 0),
         "fifo_wr": (top.fifo_wr, 0),
         "fifo_count": (top.fifo_count, 0),
@@ -967,20 +986,10 @@ def reset_values(dut):
         "spi.req_write": (top.spi.req_write, 0),
         "spi.req_addr": (top.spi.req_addr, 0),
         "spi.req_pop": (top.spi.req_pop, 0),
-        # Mandelbrot core.
-        "core.cx_latched": (core.cx_latched, 0),
-        "core.cy_latched": (core.cy_latched, 0),
-        "core.max_latched": (core.max_latched, 0),
-        "core.x": (core.x, 0),
-        "core.y": (core.y, 0),
-        "core.step": (core.step, 0),
-        "core.phase": (core.phase, 0),
-        # core.acc has no reset (loaded every cycle before it is read).
-        "core.y_next_out": (core.y_next_out, 0),
+        # Mandelbrot core. Only busy and done are reset; start loads the
+        # rest before it is read (acc is loaded every cycle).
         "core.busy": (core.busy, 0),
         "core.done": (core.done, 0),
-        "core.iteration_count": (core.iteration_count, 0),
-        "core.escaped": (core.escaped, 0),
         # Gamepad receiver.
         "gamepad.latch_sync": (pad.latch_sync, 0),
         "gamepad.clk_sync": (pad.clk_sync, 0),

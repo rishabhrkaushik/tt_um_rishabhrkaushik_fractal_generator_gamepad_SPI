@@ -247,7 +247,8 @@ async def collect_by_filler(dut, spi, count, chunk, timeout_cycles):
 
 
 def frame_cycles(width, height, max_iter):
-    return height * (width // 2 + 2) + width * height * (4 * max_iter + 1)
+    return (height // 2 + 1 + height * (width // 2 + 2) +
+            width * height * (4 * max_iter + 1))
 
 
 @cocotb.test()

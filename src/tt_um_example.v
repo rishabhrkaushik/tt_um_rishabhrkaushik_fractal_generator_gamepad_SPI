@@ -74,6 +74,17 @@ module tt_um_example (
   wire left_pressed  = pad_en && pad_left  && !pad_prev[1];
   wire right_pressed = pad_en && pad_right && !pad_prev[0];
 
+  // A report acts over two cycles, so that one adder serves both cx and cy
+  // (see the shared adder below): up/down move cy and A/Y change max_iter in
+  // the press cycle; left/right move cx, X/B change step and Start starts
+  // the frame one cycle later. Both moves of a diagonal press therefore use
+  // the old step, and Start renders the moved centre with the new step.
+  reg right_pressed_d;
+  reg left_pressed_d;
+  reg x_pressed_d;
+  reg b_pressed_d;
+  reg start_pressed_d;
+
   // SPI slave on the bidirectional Pmod (Pmod SPI pinout): uio[0] CS_N,
   // uio[1] MOSI, uio[2] MISO, uio[3] SCK. See spi_slave.v for the protocol.
   // Register map (32 bits each, MSB first):
@@ -157,8 +168,8 @@ module tt_um_example (
   // negative; a press that would leave that range does nothing, and SPI
   // writes are clamped to it. X and B in the same report cancel out.
   reg signed [31:0] step;
-  wire step_halve  = x_pressed && !b_pressed && step[31:1] != 31'd0;
-  wire step_double = b_pressed && !x_pressed && !step[30];
+  wire step_halve  = x_pressed_d && !b_pressed_d && step[31:1] != 31'd0;
+  wire step_double = b_pressed_d && !x_pressed_d && !step[30];
   wire step_change = step_halve || step_double;
   wire signed [31:0] step_next = wr_step     ? wr_step_value :
                                  step_halve  ? step >>> 1 :
@@ -194,17 +205,16 @@ module tt_um_example (
   // mod 16), mapped into [-8, 8).
   reg signed [31:0] cx_q4_28;
   reg signed [31:0] cy_q4_28;
-  wire move_x = right_pressed != left_pressed;
+  wire move_x = right_pressed_d != left_pressed_d;
   wire move_y = up_pressed != down_pressed;
-  wire signed [31:0] cx_next = wr_cx         ? spi_wr_data :
-                               !move_x       ? cx_q4_28 :
-                               right_pressed ? cx_q4_28 + step : cx_q4_28 - step;
-  wire signed [31:0] cy_next = wr_cy         ? spi_wr_data :
-                               !move_y       ? cy_q4_28 :
-                               up_pressed    ? cy_q4_28 + step : cy_q4_28 - step;
+  wire signed [31:0] add_sum;  // Shared adder output, see below.
+  wire signed [31:0] cx_next = wr_cx  ? spi_wr_data :
+                               move_x ? add_sum : cx_q4_28;
+  wire signed [31:0] cy_next = wr_cy  ? spi_wr_data :
+                               move_y ? add_sum : cy_q4_28;
 
   // Frame start/stop from the gamepad or (in SPI mode) the ctrl register.
-  wire frame_start = start_pressed || (wr_ctrl && spi_wr_data[0]);
+  wire frame_start = start_pressed_d || (wr_ctrl && spi_wr_data[0]);
   wire frame_stop  = move_x || move_y || step_change || iter_change ||
                      spi_param_wr || (wr_ctrl && !spi_wr_data[0]);
 
@@ -221,26 +231,62 @@ module tt_um_example (
   //
   // The left edge of a row is reached without a multiplier: px is loaded with
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
-  // cycles). Before the first row py is moved down by height/2 steps in the
-  // same way, in parallel. Each pixel then takes one core run
-  // (4 * max_iter + 1 cycles, 65 after reset).
+  // cycles). Before the first row py is first moved down by height/2 steps in
+  // the same way (height/2 + 1 more cycles; the adder is shared, so px and py
+  // take turns). Each pixel then takes one core run (4 * max_iter + 1 cycles,
+  // 65 after reset).
+  //
+  // The core does not latch its inputs: it reads px/py (and max_iter) for the
+  // whole run. So px/py only move on to the next pixel in the core's last
+  // cycle (core_last), and the next pixel can still start in the cycle after
+  // (core_done). The setup of the next row (which changes px) starts after
+  // the last pixel of a row instead of during it.
   localparam [1:0] IDLE      = 2'd0;
   localparam [1:0] ROW_SETUP = 2'd1;
   localparam [1:0] RENDER    = 2'd2;
   reg [1:0] state;
   reg [9:0] x_cnt;    // ROW_SETUP: steps taken so far. RENDER: column of px.
   reg [8:0] y_cnt;    // Row of py.
-  reg setup_y;        // This ROW_SETUP also moves py (first row only).
+  reg setup_y;        // ROW_SETUP is moving py (first row), not yet px.
   reg signed [31:0] px_q4_28;  // Coordinates of the next pixel to start.
   reg signed [31:0] py_q4_28;
 
-  wire setup_x_done = x_cnt >= {1'b0, width[9:1]};
-  wire setup_y_done = !setup_y || x_cnt >= {2'b0, height[8:1]};
-  wire row_last     = x_cnt == width - 10'd1;
-  wire frame_last   = y_cnt == height - 9'd1;
+  wire setup_done = x_cnt >= (setup_y ? {2'b0, height[8:1]} :
+                                         {1'b0, width[9:1]});
+  wire row_last   = x_cnt == width - 10'd1;
+  wire frame_last = y_cnt == height - 9'd1;
+
+  // Shared adder: add_sum = add_a +/- step. One user per cycle, in priority
+  // order: a cy move, a cx move (a cycle after the cy move of the same
+  // report), otherwise the frame scan (ROW_SETUP: py or px - step; RENDER:
+  // px + step along a row, py + step at the end of a row). A move stops the
+  // frame, so the scan never needs the adder in the same cycle. Only one of
+  // up/down or right/left can be set when its move is used.
+  reg signed [31:0] add_a;
+  reg add_sub;
+  always @* begin
+    if (move_y) begin
+      add_a = cy_q4_28;
+      add_sub = down_pressed;
+    end else if (move_x) begin
+      add_a = cx_q4_28;
+      add_sub = left_pressed_d;
+    end else if (state == ROW_SETUP) begin
+      add_a = setup_y ? py_q4_28 : px_q4_28;
+      add_sub = 1'b1;
+    end else begin
+      add_a = row_last ? py_q4_28 : px_q4_28;
+      add_sub = 1'b0;
+    end
+  end
+  assign add_sum = add_a + (step ^ {32{add_sub}}) + {31'd0, add_sub};
 
   wire core_busy;
+  wire core_last;
   wire core_done;
+  reg  drop_pixel;  // The running pixel belongs to an abandoned frame.
+  // The running pixel's last cycle, if it belongs to the current frame.
+  wire pixel_last = core_last && !drop_pixel;
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
   // takes 1 load cycle + 4 * max_iter iteration cycles. A pixel only starts
   // if the stream FIFO will have room for its result, so the frame waits for
@@ -251,7 +297,71 @@ module tt_um_example (
   wire core_start = state == RENDER && !core_busy && fifo_room &&
                     !frame_start && !frame_stop;
 
+  // The reset is applied last, so it only overrides the registers it lists.
+  // x_cnt, y_cnt, setup_y, px_q4_28 and py_q4_28 have no reset: a frame
+  // start loads them before RENDER/ROW_SETUP reads them, so they need no
+  // reset gating.
   always @(posedge clk) begin
+    mode_sync <= {mode_sync[0], ui_in[7]};
+    req_sync <= {req_sync[1:0], spi_req_toggle};
+    pad_prev <= {pad_y, pad_a, pad_b, pad_x, pad_start, pad_up, pad_down,
+                 pad_left, pad_right};
+    right_pressed_d <= right_pressed;
+    left_pressed_d <= left_pressed;
+    x_pressed_d <= x_pressed;
+    b_pressed_d <= b_pressed;
+    start_pressed_d <= start_pressed;
+    step <= step_next;
+    max_iter <= max_iter_next;
+    cx_q4_28 <= cx_next;
+    cy_q4_28 <= cy_next;
+    if (wr_width) width <= wr_width_value;
+    if (wr_hght) height <= wr_hght_value;
+
+    if (frame_start) begin
+      // Start comes with the cx move of its report (cy moved a cycle
+      // earlier): render the new centre.
+      px_q4_28 <= cx_next;
+      py_q4_28 <= cy_next;
+      x_cnt <= 10'd0;
+      y_cnt <= 9'd0;
+      setup_y <= 1'b1;
+      state <= ROW_SETUP;
+    end else if (frame_stop) begin
+      state <= IDLE;
+    end else begin
+      case (state)
+        ROW_SETUP: begin
+          if (setup_done) begin
+            x_cnt <= 10'd0;
+            if (setup_y) setup_y <= 1'b0;
+            else state <= RENDER;
+          end else begin
+            x_cnt <= x_cnt + 10'd1;
+            if (setup_y) py_q4_28 <= add_sum;
+            else px_q4_28 <= add_sum;
+          end
+        end
+        RENDER: begin
+          if (pixel_last) begin  // The core has read px/py for the last time.
+            if (!row_last) begin
+              x_cnt <= x_cnt + 10'd1;
+              px_q4_28 <= add_sum;
+            end else if (!frame_last) begin
+              x_cnt <= 10'd0;
+              y_cnt <= y_cnt + 9'd1;
+              px_q4_28 <= cx_q4_28;
+              py_q4_28 <= add_sum;
+              state <= ROW_SETUP;
+            end else begin
+              state <= IDLE;
+            end
+          end
+        end
+        default: ;
+      endcase
+    end
+
     if (!rst_n) begin
       step <= 32'sd1342177;
       width <= 10'd800;
@@ -260,68 +370,14 @@ module tt_um_example (
       mode_sync <= 2'b0;
       req_sync <= 3'b0;
       pad_prev <= 9'b0;
+      right_pressed_d <= 1'b0;
+      left_pressed_d <= 1'b0;
+      x_pressed_d <= 1'b0;
+      b_pressed_d <= 1'b0;
+      start_pressed_d <= 1'b0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
       state <= IDLE;
-      x_cnt <= 10'd0;
-      y_cnt <= 9'd0;
-      setup_y <= 1'b0;
-      px_q4_28 <= 32'sd0;
-      py_q4_28 <= 32'sd0;
-    end else begin
-      mode_sync <= {mode_sync[0], ui_in[7]};
-      req_sync <= {req_sync[1:0], spi_req_toggle};
-      pad_prev <= {pad_y, pad_a, pad_b, pad_x, pad_start, pad_up, pad_down,
-                   pad_left, pad_right};
-      step <= step_next;
-      max_iter <= max_iter_next;
-      cx_q4_28 <= cx_next;
-      cy_q4_28 <= cy_next;
-      if (wr_width) width <= wr_width_value;
-      if (wr_hght) height <= wr_hght_value;
-
-      if (frame_start) begin
-        // Start wins over a move in the same report: render the new centre.
-        px_q4_28 <= cx_next;
-        py_q4_28 <= cy_next;
-        x_cnt <= 10'd0;
-        y_cnt <= 9'd0;
-        setup_y <= 1'b1;
-        state <= ROW_SETUP;
-      end else if (frame_stop) begin
-        state <= IDLE;
-      end else begin
-        case (state)
-          ROW_SETUP: begin
-            if (!setup_x_done) px_q4_28 <= px_q4_28 - step;
-            if (!setup_y_done) py_q4_28 <= py_q4_28 - step;
-            if (setup_x_done && setup_y_done) begin
-              x_cnt <= 10'd0;
-              setup_y <= 1'b0;
-              state <= RENDER;
-            end else begin
-              x_cnt <= x_cnt + 10'd1;
-            end
-          end
-          RENDER: begin
-            if (core_start) begin  // The core latches px/py this cycle.
-              if (!row_last) begin
-                x_cnt <= x_cnt + 10'd1;
-                px_q4_28 <= px_q4_28 + step;
-              end else if (!frame_last) begin
-                x_cnt <= 10'd0;
-                y_cnt <= y_cnt + 9'd1;
-                px_q4_28 <= cx_q4_28;
-                py_q4_28 <= py_q4_28 + step;
-                state <= ROW_SETUP;
-              end else begin
-                state <= IDLE;
-              end
-            end
-          end
-          default: ;
-        endcase
-      end
     end
   end
 
@@ -340,6 +396,7 @@ module tt_um_example (
     .cy(py),
     .max_iteration(max_iter),
     .busy(core_busy),
+    .last(core_last),
     .done(core_done),
     .iteration_count(iteration_count),
     .escaped(escaped)
@@ -357,7 +414,6 @@ module tt_um_example (
   reg [1:0] fifo_rd;
   reg [1:0] fifo_wr;
   reg [2:0] fifo_count;
-  reg       drop_pixel;  // The running pixel belongs to an abandoned frame.
   reg       rd_valid;    // spi_rd_data[31:16] is a FIFO entry (not 0xFFFF).
   reg       taken;       // The FIFO head was loaded for sending, but is not
                          // yet known to have been sent.
@@ -406,21 +462,20 @@ module tt_um_example (
     if (fifo_push) fifo_mem[fifo_wr] <= pixel;
   end
 
+  // spi_rd_data has no reset: the SPI side only sends it after a read
+  // request has loaded it.
   always @(posedge clk) begin
-    if (!rst_n) begin
-      drop_pixel <= 1'b0;
-      spi_rd_data <= 32'd0;
-    end else begin
-      if (frame_start) drop_pixel <= core_busy;
-      else if (core_done) drop_pixel <= 1'b0;
+    if (frame_start) drop_pixel <= core_busy;
+    else if (core_done) drop_pixel <= 1'b0;
 
-      if (stream_req) begin
-        if (!stream_pop)
-          spi_rd_data <= {head_avail ? fifo_mem[head_ptr] : 16'hffff, 16'd0};
-      end else if (spi_rd) begin
-        spi_rd_data <= reg_rd;
-      end
+    if (stream_req) begin
+      if (!stream_pop)
+        spi_rd_data <= {head_avail ? fifo_mem[head_ptr] : 16'hffff, 16'd0};
+    end else if (spi_rd) begin
+      spi_rd_data <= reg_rd;
     end
+
+    if (!rst_n) drop_pixel <= 1'b0;
   end
 
   always @(posedge clk) begin

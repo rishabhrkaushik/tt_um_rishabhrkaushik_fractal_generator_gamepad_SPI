@@ -33,6 +33,7 @@ module tb ();
   reg signed [15:0] core_cy;
   reg [15:0] core_max_iteration;
   wire core_busy;
+  wire core_last;
   wire core_done;
   wire [15:0] core_iteration_count;
   wire core_escaped;
@@ -45,6 +46,7 @@ module tb ();
       .cy(core_cy),
       .max_iteration(core_max_iteration),
       .busy(core_busy),
+      .last(core_last),
       .done(core_done),
       .iteration_count(core_iteration_count),
       .escaped(core_escaped)

@@ -19,6 +19,10 @@
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 20,
 
+  "//": "SYNTH_STRATEGY - ABC script. AREA 2 gave the smallest synthesized area for this design",
+  "//": "(39.8k vs 40.3k um2 for the default AREA 0; AREA 1 and AREA 3 were larger).",
+  "SYNTH_STRATEGY": "AREA 2",
+
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,

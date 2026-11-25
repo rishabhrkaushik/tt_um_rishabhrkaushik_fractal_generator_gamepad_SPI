@@ -7,14 +7,20 @@
 // Coordinates are signed Q4.12 values.
 //
 // Protocol:
-//   - While busy is low, a high start on a rising edge latches cx/cy and
-//     max_iteration and begins a new point. start is ignored while busy is
-//     high.
-//   - The core then runs exactly 4 * max_iteration cycles (it does not stop
-//     early; after escaping, the remaining iterations are ignored). Changing
-//     the max_iteration input during a point has no effect on it.
-//   - done pulses high for one cycle when iteration_count/escaped are final.
-//     They stay stable until the next start.
+//   - While busy is low, a high start on a rising edge begins a new point.
+//     start is ignored while busy is high.
+//   - cx/cy are not latched: they are read throughout the run and must stay
+//     stable from start until the cycle in which last is high (the last
+//     cycle that reads them). They may change from the cycle after.
+//   - max_iteration is not latched either. With a stable input the core runs
+//     exactly 4 * max_iteration cycles (it does not stop early; after
+//     escaping, the remaining iterations are ignored). If it changes during
+//     a point, the run ends after the first iteration that is
+//     >= max_iteration, so it never runs past the limit.
+//   - last is high in the final cycle of the run; done pulses high for one
+//     cycle after it, when iteration_count/escaped are final. They stay
+//     stable until the next start. For a point that does not escape,
+//     iteration_count is max_iteration at the start.
 //   - max_iteration must be 1..65535 (iteration_count and the step counter
 //     are 16 bits wide).
 module mandelbrot_core (
@@ -25,14 +31,12 @@ module mandelbrot_core (
     input wire signed [15:0] cy,
     input wire [15:0] max_iteration,
     output reg busy,
+    output wire last,
     output reg done,
     output reg [15:0] iteration_count,
     output reg escaped
 );
   // Per-point state.
-  reg signed [15:0] cx_latched;
-  reg signed [15:0] cy_latched;
-  reg [15:0] max_latched;
   reg signed [15:0] x;
   reg signed [15:0] y;
   reg [15:0] step;  // Iteration number being computed (1-based).
@@ -94,7 +98,7 @@ module mandelbrot_core (
   // 18 bits hold any pre-escape result: |4xy / 2^13| <= 32768 and
   // |(x^2 - y^2) / 2^12| <= 16384, plus |c| <= 32768.
   wire signed [17:0] scaled = phase[1] ? ~e[29:12] : {e[29], e[29:13]};
-  wire signed [15:0] c_sel = phase[1] ? cx_latched : cy_latched;
+  wire signed [15:0] c_sel = phase[1] ? cx : cy;
   wire signed [17:0] c_ext = {{2{c_sel[15]}}, c_sel};
   wire signed [17:0] next_v = scaled + c_ext;
 
@@ -111,60 +115,53 @@ module mandelbrot_core (
     if (phase == 2'd1) acc[15:0] <= next_v[15:0];
   end
 
+  // The last iteration's phase 3, the final cycle of the run.
+  assign last = busy && phase == 2'd3 && step >= max_iteration;
+
+  // Only busy and done are reset (the reset is applied last, so it overrides
+  // just those two). Everything else is loaded by start before it is read:
+  // iteration_count and escaped are only used once done has pulsed.
   always @(posedge clk) begin
+    done <= 1'b0;
+
+    if (!busy) begin
+      if (start) begin
+        x <= 16'sd0;
+        y <= 16'sd0;
+        step <= 16'd1;
+        phase <= 2'd0;
+        busy <= 1'b1;
+        // A point that stays bounded has reached the maximum iteration count.
+        iteration_count <= max_iteration;
+        escaped <= 1'b0;
+      end
+    end else begin
+      phase <= phase + 2'd1;
+
+      case (phase)
+        2'd1: y_next_out <= next_v_out;
+        2'd2: y <= acc[15:0];
+        2'd3: begin
+          x <= next_v[15:0];
+          if (!escaped && (y_next_out || next_v_out)) begin
+            iteration_count <= step;
+            escaped <= 1'b1;
+          end
+
+          if (last) begin
+            busy <= 1'b0;
+            done <= 1'b1;
+          end else begin
+            step <= step + 16'd1;
+          end
+        end
+        default: ;
+      endcase
+    end
+
     if (!rst_n) begin
-      cx_latched <= 16'sd0;
-      cy_latched <= 16'sd0;
-      max_latched <= 16'd0;
-      x <= 16'sd0;
-      y <= 16'sd0;
-      step <= 16'd0;
-      phase <= 2'd0;
-      y_next_out <= 1'b0;
       busy <= 1'b0;
       done <= 1'b0;
-      iteration_count <= 16'd0;
-      escaped <= 1'b0;
-    end else begin
-      done <= 1'b0;
-
-      if (!busy) begin
-        if (start) begin
-          cx_latched <= cx;
-          cy_latched <= cy;
-          max_latched <= max_iteration;
-          x <= 16'sd0;
-          y <= 16'sd0;
-          step <= 16'd1;
-          phase <= 2'd0;
-          busy <= 1'b1;
-          // A point that stays bounded has reached the maximum iteration count.
-          iteration_count <= max_iteration;
-          escaped <= 1'b0;
-        end
-      end else begin
-        phase <= phase + 2'd1;
-
-        case (phase)
-          2'd1: y_next_out <= next_v_out;
-          2'd2: y <= acc[15:0];
-          2'd3: begin
-            x <= next_v[15:0];
-            if (!escaped && (y_next_out || next_v_out)) begin
-              iteration_count <= step;
-              escaped <= 1'b1;
-            end
-
-            if (step == max_latched) begin
-              busy <= 1'b0;
-              done <= 1'b1;
-            end else begin
-              step <= step + 16'd1;
-            end
-          end
-          default: ;
-        endcase
-      end
     end
   end
 endmodule
