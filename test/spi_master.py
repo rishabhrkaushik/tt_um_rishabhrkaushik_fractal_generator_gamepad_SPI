@@ -23,7 +23,7 @@ RP2040_SCK_HZ = 62.5e6  # clk_peri / 2 at the default 125 MHz.
 CX, CY, STEP_REG, MAX_ITER, WIDTH_REG, HEIGHT_REG, CTRL, STREAM = range(8)
 READ = 0x80
 NO_PIXEL = 0xFFFF  # Stream filler: no pixel ready.
-FIFO_DEPTH = 8
+FIFO_DEPTH = 4
 
 # Status register (CTRL read).
 STATUS_BUSY = 1 << 0

@@ -95,7 +95,7 @@ and dummy bytes and during writes.
 | 3 | `max_iter` | Escape iterations, bits 15:0 (16 after reset). Writing 0 stores 1 and 0xFFFF stores 0xFFFE |
 | 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset) |
 | 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset) |
-| 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 8) |
+| 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 4) |
 | 7 | `stream` | Read only: pixel stream |
 
 Writing any of registers 0 to 5 stops a running frame, as the gamepad
@@ -109,7 +109,7 @@ per pixel (16 bits, MSB first), in scan order, for as long as CS_N stays low.
 Each pixel is the escape iteration, or 0 for a pixel that stayed bounded.
 0xFFFF means no pixel was ready yet; since `max_iter` is at most 0xFFFE it
 is never a pixel value, and the next two bytes try again. Finished pixels
-wait in an 8-entry FIFO. A new pixel only starts when there is room for its
+wait in a 4-entry FIFO. A new pixel only starts when there is room for its
 result, so a slow reader (or none) pauses the frame instead of losing
 pixels. A pixel only leaves the FIFO once both of its bytes have been sent;
 one that was being sent when CS_N went high is sent again, from its high

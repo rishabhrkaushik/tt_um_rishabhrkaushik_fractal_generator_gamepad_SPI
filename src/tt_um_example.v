@@ -219,9 +219,12 @@ module tt_um_example (
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
   // takes 1 load cycle + 4 * max_iter iteration cycles. A pixel only starts
   // if the stream FIFO will have room for its result, so the frame waits for
-  // a slow SPI master instead of losing pixels.
+  // a slow SPI master instead of losing pixels. No pixel starts on a frame
+  // start or stop: it would use the old frame's px/py, and on a start it
+  // would not be dropped (drop_pixel only covers a pixel already running).
   wire fifo_room;
-  wire core_start = state == RENDER && !core_busy && fifo_room;
+  wire core_start = state == RENDER && !core_busy && fifo_room &&
+                    !frame_start && !frame_stop;
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -324,11 +327,11 @@ module tt_um_example (
   // it, and the result of a pixel that was still running when the frame
   // (re)started is dropped, so a stream read after a start returns that
   // frame's pixels from the first one.
-  localparam [3:0] FIFO_DEPTH = 4'd8;
-  reg [15:0] fifo_mem [0:7];
-  reg [2:0] fifo_rd;
-  reg [2:0] fifo_wr;
-  reg [3:0] fifo_count;
+  localparam [2:0] FIFO_DEPTH = 3'd4;
+  reg [15:0] fifo_mem [0:3];
+  reg [1:0] fifo_rd;
+  reg [1:0] fifo_wr;
+  reg [2:0] fifo_count;
   reg       drop_pixel;  // The running pixel belongs to an abandoned frame.
   reg       rd_valid;    // spi_rd_data[31:16] is a FIFO entry (not 0xFFFF).
   reg       taken;       // The FIFO head was loaded for sending, but is not
@@ -336,7 +339,7 @@ module tt_um_example (
 
   // The pixel that finishes this cycle (core_done) is counted as well, so the
   // pixel started now always has a free entry when it finishes.
-  assign fifo_room = fifo_count + {3'd0, core_done} < FIFO_DEPTH;
+  assign fifo_room = fifo_count + {2'd0, core_done} < FIFO_DEPTH;
 
   // Stream requests, per 16-bit pixel. The SPI side loads both bytes of the
   // pixel in spi_rd_data for sending (take, after loading the low byte) and,
@@ -352,12 +355,14 @@ module tt_um_example (
   wire fifo_pop   = stream_pop && taken;
   wire taken_next = stream_req && spi_req_take && rd_valid;
   wire fifo_push  = core_done && !drop_pixel && !frame_start;
-  wire [3:0] count_after_pop = fifo_count - {3'd0, fifo_pop};
-  wire [2:0] head_ptr = fifo_rd + {2'd0, fifo_pop} + {2'd0, taken_next};
-  wire head_avail = count_after_pop > {3'd0, taken_next};
+  wire [2:0] count_after_pop = fifo_count - {2'd0, fifo_pop};
+  wire [1:0] head_ptr = fifo_rd + {1'd0, fifo_pop} + {1'd0, taken_next};
+  wire head_avail = count_after_pop > {2'd0, taken_next};
 
-  wire busy = state != IDLE || (core_busy && !drop_pixel);
-  wire [31:0] status = {20'd0, fifo_count, 6'd0, spi_mode, busy};
+  // core_done counts too: the core is no longer busy in that cycle, but its
+  // pixel only reaches fifo_count on the next edge.
+  wire busy = state != IDLE || ((core_busy || core_done) && !drop_pixel);
+  wire [31:0] status = {21'd0, fifo_count, 6'd0, spi_mode, busy};
 
   reg [31:0] reg_rd;
   always @* begin
@@ -395,15 +400,15 @@ module tt_um_example (
 
   always @(posedge clk) begin
     if (!rst_n || frame_start) begin
-      fifo_rd <= 3'd0;
-      fifo_wr <= 3'd0;
-      fifo_count <= 4'd0;
+      fifo_rd <= 2'd0;
+      fifo_wr <= 2'd0;
+      fifo_count <= 3'd0;
       rd_valid <= 1'b0;
       taken <= 1'b0;
     end else begin
-      if (fifo_push) fifo_wr <= fifo_wr + 3'd1;
-      if (fifo_pop) fifo_rd <= fifo_rd + 3'd1;
-      fifo_count <= fifo_count + {3'd0, fifo_push} - {3'd0, fifo_pop};
+      if (fifo_push) fifo_wr <= fifo_wr + 2'd1;
+      if (fifo_pop) fifo_rd <= fifo_rd + 2'd1;
+      fifo_count <= fifo_count + {2'd0, fifo_push} - {2'd0, fifo_pop};
       if (spi_rd) begin
         if (!stream_pop) rd_valid <= stream_req && head_avail;
         taken <= taken_next;

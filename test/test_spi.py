@@ -10,7 +10,7 @@ runs.
 """
 
 import cocotb
-from cocotb.triggers import ClockCycles, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, Timer
 
 from spi_master import (
     CTRL,
@@ -366,3 +366,112 @@ async def test_spi_restart_and_stop(dut):
     await write_regs(spi, HEIGHT_REG, height)
     await ClockCycles(dut.clk, 100)
     assert not await read_reg(spi, CTRL) & STATUS_BUSY
+
+
+class EdgeCounter:
+    """Counts clock cycles in which cond(dut.user_project) holds (RTL only).
+
+    Sampled at the falling edge, when the cycle's values have settled; the
+    signals used are synchronous, so they hold until the next rising edge.
+    """
+
+    def __init__(self, dut, cond):
+        self.hits = 0
+        self._task = None
+        if is_rtl(dut):
+            self._task = cocotb.start_soon(self._run(dut, cond))
+
+    async def _run(self, dut, cond):
+        top = dut.user_project
+        while True:
+            await FallingEdge(dut.clk)
+            if cond(top):
+                self.hits += 1
+
+    def stop(self):
+        if self._task is not None:
+            self._task.cancel()
+
+
+def bit(handle):
+    return int(handle.value) == 1
+
+
+@cocotb.test()
+async def test_spi_restart_between_pixels(dut):
+    """A start in a cycle where the core is idle mid-frame (the cycle a pixel
+    finishes) launches no pixel of the old frame into the new stream.
+
+    The start is swept over many SCK/clock phases so that some land in that
+    cycle. With max_iter 3 a pixel takes 13 cycles, so about one start in 13
+    does; the sweep spans one pixel. max_iter 3 also keeps the FIFO from
+    filling (no room, so no window) during the ~32-cycle restart write. A
+    stale pixel would show up as one pixel too many.
+    """
+    spi = await reset_spi(dut)
+    cx, cy, step, max_iter, width, height = -201326592, 26843546, STEP, 3, 8, 2
+    await configure(spi, cx, cy, step, max_iter, width, height)
+    expected = [expected_pixel(x, y, max_iter)
+                for x, y in frame_pixels(cx, cy, width, height, step)]
+
+    # The window: a start while RENDER has the core idle and FIFO room, which
+    # is when core_start would fire without the start/stop gating.
+    window = EdgeCounter(dut, lambda t: (
+        bit(t.frame_start) and int(t.state.value) == 2 and
+        not bit(t.core_busy) and bit(t.fifo_room)))
+
+    for offset_ns in range(0, 280, 7):
+        await write_regs(spi, CTRL, 1)
+        if offset_ns:
+            await Timer(offset_ns, unit="ns")
+        await write_regs(spi, CTRL, 1)  # The restart under test.
+        pixels = await collect_by_level(dut, spi, len(expected), 2000)
+        assert pixels == expected, f"offset {offset_ns} ns"
+        await ClockCycles(dut.clk, 30)
+        status = await read_reg(spi, CTRL)
+        assert status == STATUS_SPI_MODE, f"offset {offset_ns} ns: {status:#x}"
+
+    window.stop()
+    if is_rtl(dut):
+        dut._log.info("restarts in the window: %d", window.hits)
+        assert window.hits > 0, "no restart landed in the window"
+
+
+@cocotb.test()
+async def test_spi_busy_covers_last_pixel(dut):
+    """busy stays high until the last pixel is counted in the FIFO level.
+
+    A status read is swept across the end of a short frame (fewer pixels than
+    the FIFO holds, never read). Whenever it reports not busy, every pixel of
+    the frame must already be counted.
+    """
+    spi = await reset_spi(dut)
+    cx, cy, step, max_iter, width, height = -201326592, 26843546, STEP, 1, 4, 1
+    await configure(spi, cx, cy, step, max_iter, width, height)
+    count = width * height
+    assert count <= FIFO_DEPTH
+
+    # The window: a status read sampled in the last pixel's done cycle, when
+    # the frame has ended and the core is idle but fifo_count is one short.
+    window = EdgeCounter(dut, lambda t: (
+        bit(t.spi_rd) and int(t.spi_req_addr.value) == CTRL and
+        bit(t.core_done) and int(t.state.value) == 0 and
+        not bit(t.drop_pixel)))
+
+    idle_reads = 0
+    for offset_ns in range(0, 1400, 7):
+        await write_regs(spi, CTRL, 1)
+        if offset_ns:
+            await Timer(offset_ns, unit="ns")
+        status = await read_reg(spi, CTRL)
+        if not status & STATUS_BUSY:
+            idle_reads += 1
+            assert fifo_level(status) == count, (
+                f"offset {offset_ns} ns: not busy with {fifo_level(status)} "
+                f"of {count} pixels counted")
+
+    window.stop()
+    assert idle_reads > 0  # The sweep reaches past the end of the frame.
+    if is_rtl(dut):
+        dut._log.info("status reads in the window: %d", window.hits)
+        assert window.hits > 0, "no status read landed in the window"
