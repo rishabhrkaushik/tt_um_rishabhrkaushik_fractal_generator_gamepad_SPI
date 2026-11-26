@@ -29,8 +29,8 @@ module tb ();
 `ifndef GL_TEST
   // Exercise the same core with test-controlled coordinates without using pins.
   reg core_start;
-  reg signed [15:0] core_cx;
-  reg signed [15:0] core_cy;
+  reg signed [27:0] core_cx;  // Q4.24
+  reg signed [27:0] core_cy;
   reg [15:0] core_max_iteration;
   wire core_busy;
   wire core_last;

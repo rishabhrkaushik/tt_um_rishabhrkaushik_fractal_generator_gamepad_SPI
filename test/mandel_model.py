@@ -4,7 +4,7 @@
 Everything here mirrors the RTL arithmetic (widths, wrap-around, rounding),
 so the tests can compare every pixel and register value exactly:
 
-  core          mandelbrot_core.v: Q4.12 escape iteration, 18 cycles/iteration
+  core          mandelbrot_core.v: Q4.24 escape iteration, 30 cycles/iteration
   frame scan    tt_um_example.v:   pixel (col, row) coordinates, Q4.28 mod 16
   registers     tt_um_example.v:   SPI write clamps, gamepad press rules
   timing        tt_um_example.v:   cycle of every pixel start and frame end
@@ -12,6 +12,18 @@ so the tests can compare every pixel and register value exactly:
 
 MASK32 = 0xFFFFFFFF
 Q28 = 1 << 28  # Q4.28 one.
+
+# Core number format (mandelbrot_core.v, parameter W): signed Q4.24.
+CORE_W = 28                 # Coordinate width.
+CORE_F = CORE_W - 4         # Fraction bits.
+CORE_V = CORE_W + 2         # Rescaled result + c, before the escape test.
+CORE_SHIFT = 28 - CORE_F    # Q4.28 -> core format: drop the low 4 bits.
+CORE_TWO = 1 << (CORE_F + 1)  # 2.0, the escape bound.
+CORE_MAX = (1 << (CORE_W - 1)) - 1  # Largest / smallest core coordinate.
+CORE_MIN = -(1 << (CORE_W - 1))
+# Core cycles per iteration: two radix-4 Booth products of W/2 steps plus a
+# load cycle each.
+ITER_CYCLES = 2 * (CORE_W // 2 + 1)
 
 # Reset values (tt_um_example.v reset block).
 STEP_RESET = 0x00147000  # 327 * 2^12, 0.0049896
@@ -65,8 +77,9 @@ def pad_report(*buttons):
 # --------------------------------------------------------------------------
 
 def core_cycles(max_iter):
-    """Busy cycles of one core run: 18 per iteration, N = max_iter + 1."""
-    return 18 * (max_iter + 1)
+    """Busy cycles of one core run: ITER_CYCLES (30) per iteration,
+    N = max_iter + 1."""
+    return ITER_CYCLES * (max_iter + 1)
 
 
 def pixel_period(max_iter):
@@ -74,30 +87,36 @@ def pixel_period(max_iter):
     return core_cycles(max_iter) + 1
 
 
-def core_point(cx16, cy16, max_iter):
-    """(iteration_count, escaped) of the core for Q4.12 inputs.
+def core_point(cx, cy, max_iter):
+    """(iteration_count, escaped) of the core for Q4.24 (28-bit) inputs.
 
-    Per iteration (both products of the old x, y; exact 16 x 16 Booth
-    products, floor >> 12 into 18 bits, + c in 18 bits, escape when the
-    18-bit result is outside +/-8192, kept as 16 bits):
-        new y = (wrap16(2x) * y) >> 12 + cy
-        new x = (wrap16(x + y) * wrap16(x - y)) >> 12 + cx
+    Per iteration (both products of the old x, y; exact 28 x 28 Booth
+    products, floor >> 24 into 30 bits, + c in 30 bits, escape when the
+    30-bit result is outside +/-2.0 (2^25), kept as 28 bits):
+        new y = (wrap28(2x) * y) >> 24 + cy
+        new x = (wrap28(x + y) * wrap28(x - y)) >> 24 + cx
     Iterations after the escape do not change the result, so stop there.
     """
+    W, F, V, TWO = CORE_W, CORE_F, CORE_V, CORE_TWO
     n = max_iter + 1
     x = y = 0
     for k in range(1, n + 1):
-        ny = sx(sx((sx(2 * x, 16) * y) >> 12, 18) + cy16, 18)
-        nx = sx(sx((sx(x + y, 16) * sx(x - y, 16)) >> 12, 18) + cx16, 18)
-        if ny > 8192 or ny < -8192 or nx > 8192 or nx < -8192:
+        ny = sx(sx((sx(2 * x, W) * y) >> F, V) + cy, V)
+        nx = sx(sx((sx(x + y, W) * sx(x - y, W)) >> F, V) + cx, V)
+        if ny > TWO or ny < -TWO or nx > TWO or nx < -TWO:
             return k, True
-        x, y = sx(nx, 16), sx(ny, 16)
+        x, y = sx(nx, W), sx(ny, W)
     return n, False
 
 
-def pixel_value(cx16, cy16, max_iter):
+def core_input(v_q4_28):
+    """Core coordinate (Q4.24) of a signed Q4.28 value: px_q4_28[31:4]."""
+    return s32(v_q4_28) >> CORE_SHIFT
+
+
+def pixel_value(cx, cy, max_iter):
     """Stream value of a pixel: escape iteration, 0 if it does not escape."""
-    count, escaped = core_point(cx16, cy16, max_iter)
+    count, escaped = core_point(cx, cy, max_iter)
     return count if escaped else 0
 
 
@@ -106,18 +125,18 @@ def pixel_value(cx16, cy16, max_iter):
 # --------------------------------------------------------------------------
 
 def frame_points(cx, cy, step, width, height):
-    """Q4.12 (px, py) of every pixel in stream order (row by row).
+    """Q4.24 (px, py) of every pixel in stream order (row by row).
 
     Pixel (col, row) is (cx + (col - width/2) * step, cy + (row - height/2)
-    * step) modulo 2^32 (Q4.28 mod 16), truncated to Q4.12 (>> 16).
+    * step) modulo 2^32 (Q4.28 mod 16), truncated to Q4.24 (>> 4).
     """
     x0 = cx - (width // 2) * step
     y0 = cy - (height // 2) * step
     pts = []
     for r in range(height):
-        py = s32(y0 + r * step) >> 16
+        py = core_input(y0 + r * step)
         for c in range(width):
-            pts.append((s32(x0 + c * step) >> 16, py))
+            pts.append((core_input(x0 + c * step), py))
     return pts
 
 
@@ -129,7 +148,8 @@ def render(cx, cy, step, max_iter, width, height):
 
 def render_np(cx, cy, step, max_iter, width, height):
     """Same as render(), vectorised with numpy; returns a (height, width)
-    uint16 array. Used for the full-size frames."""
+    uint16 array. Used for the full-size frames. int64 is enough: before a
+    point escapes, |x|, |y| <= 2.0 and the products are < 2^55."""
     import numpy as np
 
     def wrap(a, bits):
@@ -138,27 +158,27 @@ def render_np(cx, cy, step, max_iter, width, height):
 
     cols = np.arange(width, dtype=np.int64)
     rows = np.arange(height, dtype=np.int64)
-    px = wrap(cx - (width // 2) * step + cols * step, 32) >> 16
-    py = wrap(cy - (height // 2) * step + rows * step, 32) >> 16
-    cx16 = np.broadcast_to(px[None, :], (height, width)).ravel().copy()
-    cy16 = np.broadcast_to(py[:, None], (height, width)).ravel().copy()
+    W, F, V, TWO = CORE_W, CORE_F, CORE_V, CORE_TWO
+    px = wrap(cx - (width // 2) * step + cols * step, 32) >> CORE_SHIFT
+    py = wrap(cy - (height // 2) * step + rows * step, 32) >> CORE_SHIFT
+    ccx = np.broadcast_to(px[None, :], (height, width)).ravel().copy()
+    ccy = np.broadcast_to(py[:, None], (height, width)).ravel().copy()
 
-    out = np.zeros(cx16.size, dtype=np.uint16)
-    idx = np.arange(cx16.size)
-    x = np.zeros_like(cx16)
-    y = np.zeros_like(cx16)
+    out = np.zeros(ccx.size, dtype=np.uint16)
+    idx = np.arange(ccx.size)
+    x = np.zeros_like(ccx)
+    y = np.zeros_like(ccx)
     for k in range(1, max_iter + 2):
-        ny = wrap(wrap((wrap(2 * x, 16) * y) >> 12, 18) + cy16, 18)
-        nx = wrap(wrap((wrap(x + y, 16) * wrap(x - y, 16)) >> 12, 18) + cx16,
-                  18)
-        esc = (np.abs(ny) > 8192) | (np.abs(nx) > 8192)
+        ny = wrap(wrap((wrap(2 * x, W) * y) >> F, V) + ccy, V)
+        nx = wrap(wrap((wrap(x + y, W) * wrap(x - y, W)) >> F, V) + ccx, V)
+        esc = (np.abs(ny) > TWO) | (np.abs(nx) > TWO)
         if esc.any():
             out[idx[esc]] = k
             keep = ~esc
-            idx, x, y = idx[keep], wrap(nx[keep], 16), wrap(ny[keep], 16)
-            cx16, cy16 = cx16[keep], cy16[keep]
+            idx, x, y = idx[keep], wrap(nx[keep], W), wrap(ny[keep], W)
+            ccx, ccy = ccx[keep], ccy[keep]
         else:
-            x, y = wrap(nx, 16), wrap(ny, 16)
+            x, y = wrap(nx, W), wrap(ny, W)
         if idx.size == 0:
             break
     return out.reshape(height, width)

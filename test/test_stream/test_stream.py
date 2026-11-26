@@ -16,7 +16,7 @@ size (out/mandelbrot_frames.npz for 800x480, out/mandelbrot_frames_1920x1080
 .npz), and view_frames.py --save writes out/frame_N.png for all of them.
 
 Jobs run in parallel, longest first; the whole set takes ~13 min of wall
-time on an 8+ core machine (frames are fixed cost: 18 * N + 1 cycles per
+time on an 8+ core machine (frames are fixed cost: 30 * N + 1 cycles per
 pixel, independent of the image). Run from test/:
 
     python test_stream/test_stream.py                 # all jobs (make full_views)
@@ -170,7 +170,9 @@ SEAHORSE = (-0.7453, 0.1127)
 ELEPHANT = (0.2925, 0.0149)
 TRIPLE_SPIRAL = (-0.0880, 0.6543)
 MINI_BROT = (-1.7685, 0.0)
-S0 = 0x147000  # Reset step: 1x zoom.
+# Seahorse valley spiral centre, detailed down to the Q4.24 limit.
+SPIRAL = (-0.743643887037151, 0.131825904205330)
+S0 = 0x147000  # Reset step: 1x zoom. S0 >> k is 2^k x zoom.
 
 
 def jobs():
@@ -200,8 +202,7 @@ def jobs():
               .shot("07_seahorse_16x_n1024", "seahorse valley 16x, N=1024")))
     j.append(("seahorse_128x_n256", Script()
               .goto(-0.74364, 0.13188, S0 >> 7, 255)
-              .shot("08_seahorse_128x_n256", "seahorse valley 128x, N=256 "
-                    "(below Q4.12 pixel resolution)")))
+              .shot("08_seahorse_128x_n256", "seahorse valley 128x, N=256")))
     j.append(("elephant", Script()
               .goto(*ELEPHANT, S0 >> 4, 255)
               .shot("09_elephant_16x_n256", "elephant valley 16x, N=256")))
@@ -223,6 +224,28 @@ def jobs():
               .iterations(128)
               .shot("13_fullhd_seahorse_8x_n128",
                     "1920x1080 seahorse valley 8x, N=128")))
+
+    # Deep zooms that need the Q4.24 core. At 4096x the pixel spacing is
+    # 327 Q4.28 units = 20.4 Q4.24 LSBs, the same ratio the reset view had
+    # with the old Q4.12 core. 4096x is reached with 12 gamepad X presses
+    # from the reset step (exact halvings, step 327). At 65536x the spacing
+    # is 20 units = 1.25 LSBs: past the core's resolution, pixels repeat.
+    j.append(("spiral_1024x_n512", Script()
+              .goto(*SPIRAL, S0 >> 10, 511)
+              .shot("14_spiral_1024x_n512",
+                    "seahorse spiral 1024x, N=512")))
+    j.append(("spiral_4096x_n1024_pad", Script()
+              .goto(*SPIRAL, S0, 1023).mode(False).zoom(12)
+              .shot("15_spiral_4096x_n1024",
+                    "seahorse spiral 4096x, N=1024 (12 X presses)")))
+    j.append(("elephant_4096x_n512", Script()
+              .goto(*ELEPHANT, S0 >> 12, 511)
+              .shot("16_elephant_4096x_n512",
+                    "elephant valley 4096x, N=512")))
+    j.append(("spiral_65536x_n512", Script()
+              .goto(*SPIRAL, S0 >> 16, 511)
+              .shot("17_spiral_65536x_n512", "seahorse spiral 65536x, N=512 "
+                    "(below Q4.24 pixel resolution)")))
     return j
 
 
