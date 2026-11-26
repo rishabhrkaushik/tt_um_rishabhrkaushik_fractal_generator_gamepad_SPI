@@ -38,8 +38,18 @@ COMPILE_ARGS 		+= -I$(SRC_DIR)
 VERILOG_SOURCES += $(PWD)/tb.v
 TOPLEVEL = tb
 
-# List test modules to run, separated by commas and without the .py suffix:
-COCOTB_TEST_MODULES = test,test_spi
+# List test modules to run, separated by commas and without the .py suffix.
+# Tests 1-3 (fast, ~1.5 min): SPI, gamepad, small views. Test 4 (full-size
+# views recorded from the SPI stream, Verilator, ~13 min) runs with
+# `make full_views` (test_stream/test_stream.py).
+COCOTB_TEST_MODULES ?= test_1_spi,test_2_gamepad,test_3_small_views
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+# Test 4: full-size views recorded from the SPI pixel stream (Verilator
+# harness, parallel jobs). The .npz files (view_frames.py format) and
+# frame_N.png go to test_stream/out/.
+.PHONY: full_views
+full_views:
+	python test_stream/test_stream.py $(FULL_VIEWS_ARGS)

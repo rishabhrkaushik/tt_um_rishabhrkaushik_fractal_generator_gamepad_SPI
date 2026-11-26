@@ -18,25 +18,26 @@ import os
 
 import matplotlib
 import numpy as np
-from matplotlib.colors import (BoundaryNorm, LinearSegmentedColormap,
-                               ListedColormap)
+from matplotlib.colors import BoundaryNorm, ListedColormap
 
 # Escape iterations of files that do not record it (the chip's value).
 DEFAULT_MAX_ITERATION = 16
 
-# Single-hue blue ramp, dark to light: points that escape at once are dark and
-# points near the set boundary are light. Interior points (0) are black.
-BLUE_RAMP = ["#0d366b", "#104281", "#184f95", "#1c5cab", "#256abf", "#2a78d6",
-             "#3987e5", "#5598e7", "#6da7ec", "#86b6ef", "#9ec5f4", "#b7d3f6",
-             "#cde2fb"]
-
-
 def make_colormap(max_iteration):
-    """Colour for each pixel value 0..max_iteration."""
-    # Interpolated, so every iteration count gets its own shade.
-    ramp = LinearSegmentedColormap.from_list("blue", BLUE_RAMP)
-    colours = ["#000000"] + [ramp(i / max(max_iteration - 1, 1))
-                             for i in range(max_iteration)]
+    """Colour for each pixel value 0..max_iteration.
+
+    0 (never escapes) is black. Escape iterations run through the multi-hue
+    turbo palette on a log scale, so the many pixels that escape early get
+    clearly different hues even at 1024 iterations; neighbouring counts
+    alternate slightly in brightness, so adjacent bands always separate.
+    """
+    turbo = matplotlib.colormaps["turbo"]
+    span = np.log(max(max_iteration, 2))
+    colours = ["#000000"]
+    for i in range(1, max_iteration + 1):
+        r, g, b, _ = turbo(0.08 + 0.92 * np.log(i) / span)
+        shade = 1.0 if i % 2 else 0.82
+        colours.append((r * shade, g * shade, b * shade))
     cmap = ListedColormap(colours)
     norm = BoundaryNorm(np.arange(-0.5, max_iteration + 1.5), cmap.N)
     return cmap, norm

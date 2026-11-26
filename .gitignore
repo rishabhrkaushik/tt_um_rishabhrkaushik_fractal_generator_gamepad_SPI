@@ -17,3 +17,5 @@ test/test_stream/mandelbrot_frames.npz
 test/test_stream/frame_1.png
 test/tb.surf.ron
 test/test_stream/frame_2.png
+test/test_stream/build
+test/test_stream/out

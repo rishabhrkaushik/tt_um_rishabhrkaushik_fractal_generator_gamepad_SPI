@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Test 3: small views at different iteration levels and positions.
+
+Each view is set up and started in one SPI burst (registers 0..5 + ctrl),
+read back through the SPI pixel stream and compared pixel by pixel with the
+bit-exact model (mandel_model.render). On RTL, the run of every pixel is
+also checked at exact clock cycles: its start edge, the Q4.12 px/py and
+max_iter the core reads, its done edge, and the edge the frame ends.
+An ASCII rendering of each view is logged for manual inspection.
+
+views_00 checks the core's own protocol on the testbench's second core
+instance (tb.test_core): busy for exactly 18 * N cycles, last/done timing,
+results held until the next start, max_iteration changes mid-run.
+"""
+
+import cocotb
+from cocotb.triggers import FallingEdge, ReadOnly
+
+from mandel_model import (CTRL_START, REG_CX, ascii_view, core_cycles,
+                          core_point, frame_points, pixel_period, q4_28,
+                          render, u32)
+from tt_drivers import CLK_NS, RTL, RtlMonitor, Spi, TT
+
+# (label, cx, cy, step, max_iter, width, height). Floats are converted to
+# Q4.28; ints are raw Q4.28 register values.
+ITERATION_LEVELS = [
+    ("whole set, N=1", -0.75, 0.0, 0.125, 0, 24, 18),
+    ("whole set, N=2", -0.75, 0.0, 0.125, 1, 24, 18),
+    ("whole set, N=4", -0.75, 0.0, 0.125, 3, 24, 18),
+    ("whole set, N=8", -0.75, 0.0, 0.125, 7, 24, 18),
+    ("whole set, N=16", -0.75, 0.0, 0.125, 15, 24, 18),
+    ("whole set, N=32", -0.75, 0.0, 0.1875, 31, 16, 12),
+    ("whole set, N=64", -0.75, 0.0, 0.25, 63, 12, 9),
+]
+INTERESTING_PLACES = [
+    ("seahorse valley, N=64", -0.7453, 0.1127, 0.0015, 63, 12, 8),
+    ("elephant valley, N=64", 0.2925, 0.0149, 0.0015, 63, 12, 8),
+    ("triple spiral, N=64", -0.0880, 0.6543, 0.002, 63, 12, 8),
+    ("period-3 bulb, N=32", -0.1225, 0.7449, 0.03, 31, 12, 8),
+    ("mini Mandelbrot, N=128", -1.7685, 0.0, 0.0025, 127, 8, 6),
+    ("cardioid cusp, N=128", 0.26, 0.0, 0.004, 127, 8, 6),
+]
+DEEP_ITERATIONS = [
+    ("seahorse boundary, N=256", -0.7436, 0.1318, 0x10000, 255, 6, 4),
+    ("seahorse boundary, N=512", -0.7436, 0.1318, 0x10000, 511, 4, 3),
+    ("seahorse boundary, N=1024", -0.7436, 0.1318, 0x10000, 1023, 4, 2),
+]
+GEOMETRY = [
+    ("single pixel", -0.5, 0.5, 0.1, 15, 1, 1),
+    ("one row, odd width", -0.75, 0.1, 0.1, 15, 17, 1),
+    ("one column, odd height", -0.75, 0.0, 0.1, 15, 1, 9),
+    ("odd 5 x 3", -0.75, 0.1, 0.2, 15, 5, 3),
+    ("max step 2^30 (4.0), wraps", 0.0, 0.0, 1 << 30, 7, 5, 3),
+    ("straddles +8/-8 in x and y", 7.95, -7.95, 0.05, 3, 5, 5),
+    ("min step 1 across a Q4.12 boundary", 0x00100000, 0x00100000, 1, 15,
+     6, 2),
+    ("step 1/4 of the Q4.12 LSB", -0.7436, 0.1318, 0x4000, 63, 8, 2),
+]
+
+
+def q(v):
+    return v if isinstance(v, int) else q4_28(v)
+
+
+async def render_view(tt, mon, view):
+    """Start one view in a single burst, read it, check pixels and timing."""
+    label, cx, cy, step, max_iter, w, h = view
+    cx, cy, step = q(cx), q(cy), q(step)
+    exp = render(cx, cy, step, max_iter, w, h)
+    if mon:
+        mon.clear()
+    await tt.spi.write(REG_CX, u32(cx), u32(cy), step, max_iter, w, h,
+                       CTRL_START)
+    # Fast reader (62.5 MHz SCK, long bursts) so the 4-entry FIFO never
+    # fills, even at 19 cycles per pixel; idle between bursts when the
+    # pixels are slow.
+    fast = Spi(tt, half_ns=8)
+    got = []
+    period_ns = pixel_period(max_iter) * CLK_NS
+    while len(got) < len(exp):
+        px = [p for p in await fast.stream(min(32, len(exp) - len(got)))
+              if p != 0xFFFF]
+        got += px
+        if not px and period_ns > 4000:
+            await tt.cycles(pixel_period(max_iter) // 3)
+    tt.dut._log.info("%s: %d x %d, N=%d\n%s", label, w, h, max_iter + 1,
+                     ascii_view(got, w, max_iter))
+    assert got == exp, f"{label}: pixels differ at " + str(
+        [i for i, (g, e) in enumerate(zip(got, exp)) if g != e][:20])
+    for _ in range(20):
+        if not (await tt.spi.status())[0]:
+            break
+    assert (await tt.spi.status())[0] == 0, f"{label}: still busy"
+    if mon:
+        mon.check_frame(frame_points(cx, cy, step, w, h), w, h, max_iter)
+
+
+async def run_views(dut, views):
+    tt = TT(dut)
+    await tt.start(spi_mode=True)
+    mon = RtlMonitor(tt) if RTL else None
+    for view in views:
+        await render_view(tt, mon, view)
+    if mon:
+        mon.stop()
+
+
+@cocotb.test(skip=not RTL)
+async def views_00_core_protocol(dut):
+    """RTL, tb.test_core: exact run length, last/done, held results,
+    start ignored while busy, max_iteration changed during a run."""
+    tt = TT(dut)
+    await tt.start(spi_mode=True)
+    core_busy, core_done = dut.core_busy, dut.core_done
+
+    async def run(cx16, cy16, max_iter, change=None, extra_start_at=None,
+                  fast=False):
+        """One core run; change = (cycle after start, new max_iteration).
+        Returns (count, escaped, done edge - start edge). fast: only wait
+        for done (no per-cycle checks)."""
+        await FallingEdge(dut.clk)
+        dut.core_cx.value = cx16
+        dut.core_cy.value = cy16
+        dut.core_max_iteration.value = max_iter
+        dut.core_start.value = 1
+        await FallingEdge(dut.clk)
+        s = tt.cycle  # Start sampled at edge s.
+        dut.core_start.value = 0
+        assert int(core_busy.value) == 1
+        lasts = []
+        if fast:
+            await core_done.rising_edge
+            await FallingEdge(dut.clk)  # Same cycle as the loop's exit.
+        else:
+            while True:
+                i = tt.cycle - s  # Cycle after edge s + i.
+                if change and i == change[0]:
+                    dut.core_max_iteration.value = change[1]
+                if extra_start_at is not None:
+                    dut.core_start.value = int(i == extra_start_at)
+                await ReadOnly()
+                if not int(core_busy.value):
+                    break
+                if int(dut.core_last.value):
+                    lasts.append(i)
+                assert not int(core_done.value)
+                await FallingEdge(dut.clk)
+        d = tt.cycle - s  # Busy fell and done rose after edge s + d.
+        if not fast:
+            assert lasts == [d - 1], f"last at {lasts}, run ended at {d}"
+        assert int(core_done.value) == 1 and not int(core_busy.value)
+        count = int(dut.core_iteration_count.value)
+        esc = int(dut.core_escaped.value)
+        await FallingEdge(dut.clk)
+        dut.core_start.value = 0
+        await ReadOnly()
+        assert int(core_done.value) == 0, "done must pulse for one cycle"
+        await tt.cycles(25)  # Results held while idle.
+        assert int(dut.core_iteration_count.value) == count
+        assert int(dut.core_escaped.value) == esc
+        return count, esc, d
+
+    # Run length is exactly 18 * N for escaping and non-escaping points.
+    for cx, cy, mi in ((0, 0, 0), (0, 0, 1), (0, 0, 15), (-3000, 0, 15),
+                       (q4_28(-0.7453) >> 16, q4_28(0.1127) >> 16, 63),
+                       (32767, 32767, 7), (-32768, -32768, 7),
+                       (8192, 0, 3), (8193, 0, 3), (0, -8193, 3)):
+        count, esc, d = await run(cx, cy, mi)
+        assert d == core_cycles(mi), f"({cx}, {cy}) N={mi + 1}: {d} cycles"
+        assert (count, bool(esc)) == core_point(cx, cy, mi), \
+            f"({cx}, {cy}) N={mi + 1}: {count}/{esc}"
+
+    # A start pulse while busy is ignored.
+    assert (await run(0, 0, 3, extra_start_at=20))[2] == core_cycles(3)
+
+    # max_iteration lowered during a run: the run ends after the first
+    # iteration whose number exceeds it, checked at the iteration's last
+    # cycle (cycle 18k - 1 after the start edge for iteration k).
+    for at, new, exp_iters in ((5, 3, 4), (180, 3, 11), (179, 3, 10),
+                               (178, 3, 10), (18 * 9, 9, 10),
+                               (18 * 9 - 1, 8, 9)):
+        count, esc, d = await run(0, 0, 1023, change=(at, new))
+        assert (count, esc, d) == (exp_iters, 0, 18 * exp_iters), \
+            f"change to {new} at cycle {at}: {count} iters, {d} cycles"
+    # Raised during a run: runs to the new N.
+    count, esc, d = await run(0, 0, 3, change=(30, 7))
+    assert (count, esc, d) == (8, 0, 18 * 8)
+
+    # A dense Q4.12 grid around the set at N = 16, against the model.
+    pts = [(x, y) for x in range(-10240, 4097, 1024)
+           for y in range(-8192, 8193, 1024)]
+    for x, y in pts:
+        count, esc, d = await run(x, y, 15, fast=True)
+        assert d == core_cycles(15)
+        assert (count, bool(esc)) == core_point(x, y, 15), (x, y)
+    dut._log.info("core grid: %d points ok", len(pts))
+
+
+@cocotb.test()
+async def views_01_iteration_levels(dut):
+    """The whole set at N = 1, 2, 4, 8, 16, 32, 64."""
+    await run_views(dut, ITERATION_LEVELS)
+
+
+@cocotb.test()
+async def views_02_interesting_places(dut):
+    """Seahorse and elephant valleys, triple spiral, period-3 bulb, a mini
+    Mandelbrot and the cardioid cusp."""
+    await run_views(dut, INTERESTING_PLACES)
+
+
+@cocotb.test()
+async def views_03_deep_iterations(dut):
+    """N = 256, 512 and 1024 on the seahorse valley boundary."""
+    await run_views(dut, DEEP_ITERATIONS)
+
+
+@cocotb.test()
+async def views_04_geometry_edge_cases(dut):
+    """1 x 1, single row/column, odd sizes (width/2 rounds down), the
+    maximum step, frames wrapping across +/-8, the minimum step across a
+    Q4.12 truncation boundary, sub-LSB steps."""
+    await run_views(dut, GEOMETRY)

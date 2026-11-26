@@ -2,12 +2,11 @@
 #   pip install -r test/test_stream/requirements.txt
 #
 # Not installed by pip:
-#   - Icarus Verilog (iverilog), the simulator test/Makefile uses.
+#   - Verilator (any 5.x), which test_stream.py builds harness.cpp with.
 #   - Tkinter, for the viewer's window (matplotlib TkAgg backend):
 #     sudo apt install python3-tk
 
-# test_stream.py: cocotb simulation and saving the frames.
-cocotb==2.1.0
+# test_stream.py: checking against the model and saving the frames.
 numpy==1.26.4
 
 # view_frames.py: plotting the frames.

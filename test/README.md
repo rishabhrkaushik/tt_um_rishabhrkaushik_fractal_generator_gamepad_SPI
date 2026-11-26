@@ -1,4 +1,34 @@
-# Sample testbench for a Tiny Tapeout project
+# Testbench for the Mandelbrot renderer
+
+All tests are written from `src/*.v` and check the design only through its
+pins (plus, on RTL, a few internal signals for cycle-exact checks), against
+`mandel_model.py`, a bit-exact Python model of the core arithmetic, frame
+scan, register rules and pixel timing.
+
+| # | File | What it checks | Runtime |
+|---|------|----------------|---------|
+| 1 | `test_1_spi.py` | Every register (patterns, walking bits, clamps), bursts and the 6 -> 7 stream crossing, aborted/garbage transactions, SPI mode 0/3 at 1 to 100 MHz SCK and clock phases, gamepad-mode write lock, hand-off latency (RTL, exact cycle), ctrl start/stop/restart, FIFO stall, partial-pixel resend | ~17 s |
+| 2 | `test_2_gamepad.py` | Pmod receiver (every button, absent pad, 24-bit reports, partial reports, 100 kHz), D-pad moves and wrap at +/-8, X/B step limits, A/Y iteration limits, Start/stop/restart, same-report combinations, SPI-mode lock, press latency (RTL, exact cycle) | ~8 s |
+| 3 | `test_3_small_views.py` | Core protocol on `tb.test_core` (18 N cycles, last/done, max_iteration changes mid-run, Q4.12 grid); 24 small views at N = 1 .. 1024, interesting places and geometry edge cases: every pixel against the model, and (RTL) every pixel's start cycle, px/py and done cycle; ASCII renderings in the log | ~60 s |
+| 4 | `test_stream/test_stream.py` | 800x480 and 1920x1080 frames (default 1x view at N = 16/64/256/1024, seahorse/elephant valleys, triple spiral, mini Mandelbrot, gamepad pans) recorded from the SPI stream on a Verilator pin-level harness; registers, every pixel and the frame time against the model; frames saved as `.npz` for `test_stream/view_frames.py`, plus `frame_N.png` | ~13 min (parallel) |
+
+```sh
+make -B                        # tests 1-3 (Icarus, cocotb), as in CI
+make -B COCOTB_TEST_MODULES=test_2_gamepad
+make full_views                # test 4 (needs verilator, numpy, matplotlib)
+make full_views FULL_VIEWS_ARGS="--only seahorse --jobs 4"
+python test_stream/test_stream.py --list
+python test_stream/view_frames.py test_stream/out/mandelbrot_frames.npz            # Space: next
+python test_stream/view_frames.py test_stream/out/mandelbrot_frames_1920x1080.npz
+```
+
+Tests 1-3 are written to run at gate level too (`GATES=yes`): the checks
+that need internal signals are skipped there (not yet run against a
+netlist). Test 4 uses `test_stream/harness.cpp`, which drives the
+pins with a bit-banged SPI master and a gamepad Pmod; it is independent of
+cocotb because cocotb 2.1 needs Verilator 5.036+.
+
+## Tiny Tapeout testbench notes
 
 This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
 See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).

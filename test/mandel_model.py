@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bit-exact Python model of the Mandelbrot design, written from src/*.v.
+
+Everything here mirrors the RTL arithmetic (widths, wrap-around, rounding),
+so the tests can compare every pixel and register value exactly:
+
+  core          mandelbrot_core.v: Q4.12 escape iteration, 18 cycles/iteration
+  frame scan    tt_um_example.v:   pixel (col, row) coordinates, Q4.28 mod 16
+  registers     tt_um_example.v:   SPI write clamps, gamepad press rules
+  timing        tt_um_example.v:   cycle of every pixel start and frame end
+"""
+
+MASK32 = 0xFFFFFFFF
+Q28 = 1 << 28  # Q4.28 one.
+
+# Reset values (tt_um_example.v reset block).
+STEP_RESET = 0x00147000  # 327 * 2^12, 0.0049896
+WIDTH_RESET = 800
+HEIGHT_RESET = 480
+MAX_ITER_RESET = 15  # N = 16 iterations.
+STEP_MIN = 1
+STEP_MAX = 1 << 30
+
+# Register addresses (SPI register map).
+REG_CX, REG_CY, REG_STEP, REG_ITER, REG_WIDTH, REG_HEIGHT, REG_CTRL, \
+    REG_STREAM = range(8)
+CTRL_START = 1  # ctrl write value that starts a frame (0 stops it).
+
+# Gamepad report bit of each button: 12 bits, first shifted = bit 11.
+PAD_BITS = {"b": 11, "y": 10, "select": 9, "start": 8, "up": 7, "down": 6,
+            "left": 5, "right": 4, "a": 3, "x": 2, "l": 1, "r": 0}
+PAD_ORDER = ["b", "y", "select", "start", "up", "down", "left", "right",
+             "a", "x", "l", "r"]
+
+
+def sx(v, bits):
+    """Two's-complement value of the low `bits` bits of v."""
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+def s32(v):
+    return sx(v, 32)
+
+
+def u32(v):
+    return v & MASK32
+
+
+def q4_28(f):
+    """Nearest signed Q4.28 value of a float (as a signed int)."""
+    return s32(round(f * Q28))
+
+
+def pad_report(*buttons):
+    """12-bit gamepad report with the named buttons pressed."""
+    bits = 0
+    for b in buttons:
+        bits |= 1 << PAD_BITS[b]
+    return bits
+
+
+# --------------------------------------------------------------------------
+# Core
+# --------------------------------------------------------------------------
+
+def core_cycles(max_iter):
+    """Busy cycles of one core run: 18 per iteration, N = max_iter + 1."""
+    return 18 * (max_iter + 1)
+
+
+def pixel_period(max_iter):
+    """Cycles between two pixel starts in a row: run + 1 idle (done) cycle."""
+    return core_cycles(max_iter) + 1
+
+
+def core_point(cx16, cy16, max_iter):
+    """(iteration_count, escaped) of the core for Q4.12 inputs.
+
+    Per iteration (both products of the old x, y; exact 16 x 16 Booth
+    products, floor >> 12 into 18 bits, + c in 18 bits, escape when the
+    18-bit result is outside +/-8192, kept as 16 bits):
+        new y = (wrap16(2x) * y) >> 12 + cy
+        new x = (wrap16(x + y) * wrap16(x - y)) >> 12 + cx
+    Iterations after the escape do not change the result, so stop there.
+    """
+    n = max_iter + 1
+    x = y = 0
+    for k in range(1, n + 1):
+        ny = sx(sx((sx(2 * x, 16) * y) >> 12, 18) + cy16, 18)
+        nx = sx(sx((sx(x + y, 16) * sx(x - y, 16)) >> 12, 18) + cx16, 18)
+        if ny > 8192 or ny < -8192 or nx > 8192 or nx < -8192:
+            return k, True
+        x, y = sx(nx, 16), sx(ny, 16)
+    return n, False
+
+
+def pixel_value(cx16, cy16, max_iter):
+    """Stream value of a pixel: escape iteration, 0 if it does not escape."""
+    count, escaped = core_point(cx16, cy16, max_iter)
+    return count if escaped else 0
+
+
+# --------------------------------------------------------------------------
+# Frame scan
+# --------------------------------------------------------------------------
+
+def frame_points(cx, cy, step, width, height):
+    """Q4.12 (px, py) of every pixel in stream order (row by row).
+
+    Pixel (col, row) is (cx + (col - width/2) * step, cy + (row - height/2)
+    * step) modulo 2^32 (Q4.28 mod 16), truncated to Q4.12 (>> 16).
+    """
+    x0 = cx - (width // 2) * step
+    y0 = cy - (height // 2) * step
+    pts = []
+    for r in range(height):
+        py = s32(y0 + r * step) >> 16
+        for c in range(width):
+            pts.append((s32(x0 + c * step) >> 16, py))
+    return pts
+
+
+def render(cx, cy, step, max_iter, width, height):
+    """Expected stream of a frame (list of pixel values, stream order)."""
+    return [pixel_value(px, py, max_iter)
+            for px, py in frame_points(cx, cy, step, width, height)]
+
+
+def render_np(cx, cy, step, max_iter, width, height):
+    """Same as render(), vectorised with numpy; returns a (height, width)
+    uint16 array. Used for the full-size frames."""
+    import numpy as np
+
+    def wrap(a, bits):
+        half = 1 << (bits - 1)
+        return ((a + half) & ((1 << bits) - 1)) - half
+
+    cols = np.arange(width, dtype=np.int64)
+    rows = np.arange(height, dtype=np.int64)
+    px = wrap(cx - (width // 2) * step + cols * step, 32) >> 16
+    py = wrap(cy - (height // 2) * step + rows * step, 32) >> 16
+    cx16 = np.broadcast_to(px[None, :], (height, width)).ravel().copy()
+    cy16 = np.broadcast_to(py[:, None], (height, width)).ravel().copy()
+
+    out = np.zeros(cx16.size, dtype=np.uint16)
+    idx = np.arange(cx16.size)
+    x = np.zeros_like(cx16)
+    y = np.zeros_like(cx16)
+    for k in range(1, max_iter + 2):
+        ny = wrap(wrap((wrap(2 * x, 16) * y) >> 12, 18) + cy16, 18)
+        nx = wrap(wrap((wrap(x + y, 16) * wrap(x - y, 16)) >> 12, 18) + cx16,
+                  18)
+        esc = (np.abs(ny) > 8192) | (np.abs(nx) > 8192)
+        if esc.any():
+            out[idx[esc]] = k
+            keep = ~esc
+            idx, x, y = idx[keep], wrap(nx[keep], 16), wrap(ny[keep], 16)
+            cx16, cy16 = cx16[keep], cy16[keep]
+        else:
+            x, y = wrap(nx, 16), wrap(ny, 16)
+        if idx.size == 0:
+            break
+    return out.reshape(height, width)
+
+
+# --------------------------------------------------------------------------
+# Frame timing (stream FIFO never full)
+# --------------------------------------------------------------------------
+# Edge 0 is the rising clock edge that samples frame_start. ROW_SETUP moves
+# py down height/2 steps (+1 cycle), then px left width/2 steps (+1 cycle),
+# so RENDER starts after edge h/2 + w/2 + 2 and the first core start is
+# sampled one edge later. Pixels in a row start one pixel_period apart; the
+# start of a row adds a ROW_SETUP of w/2 + 1 cycles. The status busy bit
+# falls one edge after the last pixel's final core cycle (its done cycle).
+
+def first_start_edge(width, height):
+    return height // 2 + width // 2 + 3
+
+
+def pixel_start_edge(index, width, height, max_iter):
+    row, col = divmod(index, width)
+    return (first_start_edge(width, height)
+            + (row * width + col) * pixel_period(max_iter)
+            + row * (width // 2 + 1))
+
+
+def frame_cycles(width, height, max_iter):
+    """Edges from the frame_start edge to the edge after which busy is 0."""
+    return (pixel_start_edge(width * height - 1, width, height, max_iter)
+            + pixel_period(max_iter))
+
+
+# --------------------------------------------------------------------------
+# Register rules
+# --------------------------------------------------------------------------
+
+def spi_step_value(v):
+    """Step stored by an SPI write: clamped to 1 .. 2^30."""
+    v = u32(v)
+    if v >> 31 or v == 0:
+        return STEP_MIN
+    if v > STEP_MAX:
+        return STEP_MAX
+    return v
+
+
+def spi_size_value(v):
+    """Width/height stored by an SPI write: bits 10:0, 0 stores 1."""
+    return (v & 0x7FF) or 1
+
+
+def spi_iter_value(v):
+    return v & 0x3FF
+
+
+class Regs:
+    """View registers and the gamepad press rules of tt_um_example.v."""
+
+    def __init__(self):
+        self.cx = 0
+        self.cy = 0
+        self.step = STEP_RESET
+        self.max_iter = MAX_ITER_RESET
+        self.width = WIDTH_RESET
+        self.height = HEIGHT_RESET
+
+    def copy(self):
+        r = Regs()
+        r.__dict__.update(self.__dict__)
+        return r
+
+    def spi_write(self, addr, v):
+        v = u32(v)
+        if addr == REG_CX:
+            self.cx = s32(v)
+        elif addr == REG_CY:
+            self.cy = s32(v)
+        elif addr == REG_STEP:
+            self.step = spi_step_value(v)
+        elif addr == REG_ITER:
+            self.max_iter = spi_iter_value(v)
+        elif addr == REG_WIDTH:
+            self.width = spi_size_value(v)
+        elif addr == REG_HEIGHT:
+            self.height = spi_size_value(v)
+
+    def read(self, addr):
+        return u32([self.cx, self.cy, self.step, self.max_iter, self.width,
+                    self.height][addr])
+
+    def press(self, pressed):
+        """Apply one gamepad report whose newly pressed buttons are the set
+        `pressed` (0 -> 1 changes). Returns True if it starts a frame.
+
+        Moves use the step from before the report (cy in the press cycle,
+        cx and the step change one cycle later, both with the old step).
+        """
+        step = self.step
+        up, down = "up" in pressed, "down" in pressed
+        left, right = "left" in pressed, "right" in pressed
+        if up != down:
+            self.cy = s32(self.cy + (step if up else -step))
+        if left != right:
+            self.cx = s32(self.cx + (step if right else -step))
+        x, b = "x" in pressed, "b" in pressed
+        if x and not b and step >> 1:
+            self.step = step >> 1
+        elif b and not x and not (step >> 30) & 1:
+            self.step = s32(step << 1)
+        a, y = "a" in pressed, "y" in pressed
+        if a and not y and not (self.max_iter >> 9) & 1:
+            self.max_iter = ((self.max_iter << 1) | 1) & 0x3FF
+        elif y and not a and self.max_iter & 1:
+            self.max_iter >>= 1
+        return "start" in pressed
+
+    def render(self):
+        return render(self.cx, self.cy, self.step, self.max_iter, self.width,
+                      self.height)
+
+
+def ascii_view(pixels, width, max_iter):
+    """Small text rendering of a frame for the log: '@' never escapes,
+    ' ' .. '%' escape early .. late."""
+    shades = " .:-=+*#%@"
+    n = max_iter + 1
+    lines = []
+    for r in range(0, len(pixels), width):
+        row = pixels[r:r + width]
+        lines.append("".join(
+            "@" if v == 0 else shades[min(len(shades) - 2,
+                                          (v - 1) * (len(shades) - 1) // n)]
+            for v in row))
+    return "\n".join(lines)
