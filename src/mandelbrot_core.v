@@ -14,11 +14,16 @@
 //     stable from start until the cycle in which last is high (the last
 //     cycle that reads them). They may change from the cycle after.
 //   - max_iteration is the iteration count minus 1: 0 .. 1023 means
-//     N = 1 .. 1024 iterations. It is not latched either. With a stable
-//     input the core runs exactly 30 * N cycles (it does not stop early;
-//     after escaping, the remaining iterations are ignored). If it changes
+//     N = 1 .. 1024 iterations. It is not latched either. If it changes
 //     during a point, the run ends after the first iteration whose number is
 //     > max_iteration, so it never runs past the new limit.
+//   - The run ends as soon as the point escapes (early exit). Iteration k
+//     is cycles 30 * (k - 1) .. 30 * k - 1 of the run: the new y is known
+//     in its cycle 14 and the new x in its cycle 29. With a stable input a
+//     point runs
+//       30 * (k - 1) + 15 cycles  if the new y of iteration k escapes,
+//       30 * k cycles             if only the new x of iteration k escapes,
+//       30 * N cycles             if it does not escape.
 //   - last is high in the final cycle of the run; done pulses high for one
 //     cycle after it, when iteration_count/escaped are final. They stay
 //     stable until the next start. iteration_count is the escape iteration
@@ -36,7 +41,7 @@ module mandelbrot_core #(
     output reg busy,
     output wire last,
     output reg done,
-    output reg [10:0] iteration_count,
+    output wire [10:0] iteration_count,
     output reg escaped
 );
   localparam F = W - 4;      // Fraction bits.
@@ -49,8 +54,10 @@ module mandelbrot_core #(
   reg signed [W-1:0] x;
   reg signed [W-1:0] y;
   reg signed [W-1:0] y_new;  // New y, parked until the new x is ready.
-  reg y_next_out;            // New y fails the escape test.
-  reg [10:0] step;  // Iteration number being computed (1-based, 1 .. 1024).
+  // Iteration number being computed (1-based, 1 .. 1024). It stops counting
+  // in the run's last cycle, so it is also the result.
+  reg [10:0] step;
+  assign iteration_count = step;
 
   // Each iteration is two signed W x W multiplications, both of the old
   // x and y:
@@ -62,13 +69,14 @@ module mandelbrot_core #(
   // Each product takes STEPS + 1 cycles: bcnt = 0 .. STEPS - 1 adds radix-4
   // Booth digit bcnt of the multiplier, and bcnt = STEPS uses the finished
   // product and loads the multiplier of the next product. The start cycle
-  // loads the first one, so a point is 2 * (STEPS + 1) * N busy cycles.
+  // loads the first one, so a point is at most 2 * (STEPS + 1) * N busy
+  // cycles; it ends at the first load cycle whose new value escapes.
   //
   // Ranges: before a point escapes, |x|, |y| <= 2.0 (2^(F+1)), because an
   // iteration whose new x or y fails the escape test ends the point. So
   // |2x|, |x +/- y| <= 4.0 fit the W-bit multiplicand and multiplier and the
-  // products are <= 2^(2F+4). After escaping, x and y may overflow, but
-  // those iterations no longer affect the result.
+  // products are <= 2^(2F+4). An escaping value (which may not fit W bits)
+  // ends the run, so it is never used as an operand.
   reg sel;
   reg [3:0] bcnt;
   wire load = bcnt == STEPS[3:0];
@@ -137,14 +145,16 @@ module mandelbrot_core #(
     end
   end
 
-  // The last iteration's product 1 load cycle, the final cycle of the run:
+  // The final cycle of the run: a load cycle whose new value (y for
+  // product 0, x for product 1) escapes, or the product 1 load cycle of
   // iteration number step > max_iteration, i.e. step >= N.
-  assign last = busy && sel && load && step > {1'b0, max_iteration};
+  assign last = busy && load &&
+                (next_v_out || (sel && step > {1'b0, max_iteration}));
 
   // Only busy and done are reset (the reset is applied last, so it overrides
   // just those two). Everything else is loaded by start, or written in the
-  // first iteration, before it is read: iteration_count and escaped are only
-  // used once done has pulsed.
+  // first iteration, before it is read: step (iteration_count) and escaped
+  // are only used once done has pulsed.
   always @(posedge clk) begin
     done <= 1'b0;
 
@@ -156,33 +166,24 @@ module mandelbrot_core #(
         sel <= 1'b0;
         bcnt <= 4'd0;
         busy <= 1'b1;
-        escaped <= 1'b0;
       end
     end else if (!load) begin
       bcnt <= bcnt + 4'd1;
+    end else if (last) begin
+      // Escaped, or bounded after N iterations: step is the result.
+      busy <= 1'b0;
+      done <= 1'b1;
+      escaped <= next_v_out;
     end else begin
       bcnt <= 4'd0;
       sel <= !sel;
 
       if (!sel) begin
         y_new <= next_v[W-1:0];
-        y_next_out <= next_v_out;
       end else begin
         x <= next_v[W-1:0];
         y <= y_new;
-        // iteration_count follows step until the point escapes, so it
-        // ends at the escape iteration, or at N for a bounded point.
-        if (!escaped) begin
-          iteration_count <= step;
-          if (y_next_out || next_v_out) escaped <= 1'b1;
-        end
-
-        if (last) begin
-          busy <= 1'b0;
-          done <= 1'b1;
-        end else begin
-          step <= step + 11'd1;
-        end
+        step <= step + 11'd1;
       end
     end
 

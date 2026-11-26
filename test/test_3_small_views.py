@@ -9,8 +9,10 @@ max_iter the core reads, its done edge, and the edge the frame ends.
 An ASCII rendering of each view is logged for manual inspection.
 
 views_00 checks the core's own protocol on the testbench's second core
-instance (tb.test_core): busy for exactly 30 * N cycles, last/done timing,
-results held until the next start, max_iteration changes mid-run.
+instance (tb.test_core): run length (early exit: 30 cycles per iteration,
+ending 15 cycles into the escape iteration if y escapes, at its end if only
+x does, after 30 * N cycles if the point does not escape), last/done
+timing, results held until the next start, max_iteration changes mid-run.
 """
 
 import random
@@ -19,9 +21,9 @@ import cocotb
 from cocotb.triggers import FallingEdge, ReadOnly
 
 from mandel_model import (CORE_MAX, CORE_MIN, CORE_SHIFT, CORE_TWO,
-                          CTRL_START, ITER_CYCLES, REG_CX, ascii_view,
-                          core_cycles, core_input, core_point, frame_points,
-                          pixel_period, q4_28, render, u32)
+                          CTRL_START, ITER_CYCLES, REG_CX, Y_CYCLES,
+                          ascii_view, core_cycles, core_input, core_run,
+                          frame_points, pixel_period, q4_28, render, u32)
 from tt_drivers import CLK_NS, RTL, RtlMonitor, Spi, TT
 
 # (label, cx, cy, step, max_iter, width, height). Floats are converted to
@@ -74,9 +76,10 @@ async def render_view(tt, mon, view):
         mon.clear()
     await tt.spi.write(REG_CX, u32(cx), u32(cy), step, max_iter, w, h,
                        CTRL_START)
-    # Fast reader (62.5 MHz SCK, long bursts) so the 4-entry FIFO never
-    # fills, even at 31 cycles per pixel; idle between bursts when the
-    # pixels are slow.
+    # Fast reader (62.5 MHz SCK, long bursts); idle between bursts when the
+    # pixels can be slow. With early exit a pixel can take as little as 16
+    # cycles, so the 4-entry FIFO may fill and hold the frame back; the
+    # monitor then checks run lengths exactly and start edges as bounds.
     fast = Spi(tt, half_ns=8)
     got = []
     period_ns = pixel_period(max_iter) * CLK_NS
@@ -163,8 +166,9 @@ async def views_00_core_protocol(dut):
         assert int(dut.core_escaped.value) == esc
         return count, esc, d
 
-    # Run length is exactly 30 * N for escaping and non-escaping points.
-    # Coordinates are Q4.24: CORE_TWO is 2.0, the escape bound.
+    # Run length: exactly the model's (early exit), for escaping and
+    # non-escaping points. Coordinates are Q4.24: CORE_TWO is 2.0, the
+    # escape bound.
     for cx, cy, mi in ((0, 0, 0), (0, 0, 1), (0, 0, 15),
                        (-3000 << 12, 0, 15),
                        (core_input(q4_28(-0.7453)),
@@ -173,9 +177,14 @@ async def views_00_core_protocol(dut):
                        (CORE_TWO, 0, 3), (CORE_TWO + 1, 0, 3),
                        (0, -CORE_TWO - 1, 3)):
         count, esc, d = await run(cx, cy, mi)
-        assert d == core_cycles(mi), f"({cx}, {cy}) N={mi + 1}: {d} cycles"
-        assert (count, bool(esc)) == core_point(cx, cy, mi), \
-            f"({cx}, {cy}) N={mi + 1}: {count}/{esc}"
+        assert (count, bool(esc), d) == core_run(cx, cy, mi), \
+            f"({cx}, {cy}) N={mi + 1}: {count}/{esc}/{d} cycles, model " \
+            f"{core_run(cx, cy, mi)}"
+    # Early exit in iteration 1: y out ends at the y load (15 cycles), x out
+    # (y inside) at the x load (30 cycles); bounded runs take all N.
+    assert (await run(0, -CORE_TWO - 1, 3))[::2] == (1, Y_CYCLES)
+    assert (await run(CORE_TWO + 1, 0, 3))[::2] == (1, ITER_CYCLES)
+    assert (await run(0, 0, 3))[::2] == (4, core_cycles(3))
 
     # A start pulse while busy is ignored.
     assert (await run(0, 0, 3, extra_start_at=20))[2] == core_cycles(3)
@@ -196,7 +205,8 @@ async def views_00_core_protocol(dut):
     assert (count, esc, d) == (8, 0, C * 8)
 
     # A coarse grid around the set at N = 16 (every 0.25), and random
-    # points with all 24 fraction bits set at N = 64, against the model.
+    # points with all 24 fraction bits set at N = 64, against the model
+    # (result and run length).
     step = 1 << (28 - CORE_SHIFT - 2)  # 0.25 in Q4.24.
     pts = [(x * step, y * step, 15) for x in range(-10, 5)
            for y in range(-8, 9)]
@@ -205,8 +215,7 @@ async def views_00_core_protocol(dut):
              63) for _ in range(48)]
     for x, y, mi in pts:
         count, esc, d = await run(x, y, mi, fast=True)
-        assert d == core_cycles(mi)
-        assert (count, bool(esc)) == core_point(x, y, mi), (x, y, mi)
+        assert (count, bool(esc), d) == core_run(x, y, mi), (x, y, mi)
     dut._log.info("core grid + random: %d points ok", len(pts))
 
 

@@ -51,12 +51,14 @@ row and overlaps the last pixel of the previous row.
 The top 28 bits of each pixel coordinate (signed Q4.24) are evaluated by a
 sequential Mandelbrot core with a single radix-4 (Booth) shift-add multiplier
 that takes 30 clock cycles per iteration (two 28 x 28 multiplications of 15
-cycles each). The core reads the iteration count when it starts a pixel. Each
-pixel takes one load cycle plus 30 cycles per iteration (it always runs every
-iteration, even if the point escapes earlier), so with 16 iterations a new
-result is produced every 481 clock cycles within a row. A full 800 x 480
-frame then takes about 185 million cycles, or about 3.7 s at 50 MHz; with 128
-iterations, about 30 s, and with 1024 iterations, about 3.9 minutes.
+cycles each). The core reads the iteration count when it starts a pixel. It
+stops as soon as the point escapes: a pixel takes one load cycle plus 30
+cycles per iteration up to its escape (the new y is known half way through an
+iteration, the new x at its end), and points inside the set run all N
+iterations (30 * N + 1 cycles). Frame time therefore depends on the view: the
+reset 800 x 480 view (16% inside) takes about 1.3 s at 50 MHz with 16
+iterations, 5.6 s with 128 and 38 s with 1024, while a view that is mostly
+inside the set approaches the worst case of 3.7 s, 30 s and 3.9 minutes.
 
 With 24 fraction bits, the pixel spacing at 4096x zoom (12 X presses) is
 still about 20 core LSBs, the same ratio as the reset view had with the

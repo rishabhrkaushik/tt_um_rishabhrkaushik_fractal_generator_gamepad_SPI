@@ -288,8 +288,9 @@ class RtlMonitor:
     cycle before the edge that samples frame_start, so that edge is
     cycle + 1), every top-level core run start (the edge that sampled
     core_start, with the px/py/max_iter it reads), every core done pulse
-    (cycle after the run's final edge) and every fall of the status busy
-    bit (the edge after which it is 0)."""
+    (cycle after the run's final edge), every fall of the status busy
+    bit (the edge after which it is 0) and every fall of fifo_room (a full
+    stream FIFO, which can delay the next pixel start)."""
 
     def __init__(self, tt):
         self.tt = tt
@@ -298,13 +299,15 @@ class RtlMonitor:
         self._tasks = [cocotb.start_soon(self._frame_starts()),
                        cocotb.start_soon(self._core_starts()),
                        cocotb.start_soon(self._core_dones()),
-                       cocotb.start_soon(self._busy_falls())]
+                       cocotb.start_soon(self._busy_falls()),
+                       cocotb.start_soon(self._fifo_fulls())]
 
     def clear(self):
         self.frame_starts = []
         self.core_runs = []   # (start edge, px, py, max_iter)
         self.core_dones = []  # edge after which done is high
         self.busy_falls = []
+        self.fifo_fulls = []
 
     def stop(self):
         for t in self._tasks:
@@ -337,32 +340,56 @@ class RtlMonitor:
             await ReadOnly()
             self.busy_falls.append(self.tt.cycle)
 
+    async def _fifo_fulls(self):
+        while True:
+            await self.top.fifo_room.falling_edge
+            await ReadOnly()
+            self.fifo_fulls.append(self.tt.cycle)
+
     def check_frame(self, points, width, height, max_iter, log=None):
-        """Check one complete, never-stalled frame against the timing model:
-        every pixel start edge, its px/py/max_iter, every done edge and the
-        busy fall, all relative to the frame_start edge."""
-        from mandel_model import (core_cycles, frame_cycles,
-                                  pixel_start_edge)
+        """Check one complete frame against the timing model, relative to
+        the frame_start edge: every pixel's px/py/max_iter, its run length
+        (early exit: per point, from core_run) and the busy fall after the
+        last done. If the stream FIFO never filled, every pixel start edge
+        is exact too; otherwise a start may be later than the model (the
+        reader held the frame back), but never before the previous pixel's
+        done cycle (+ ROW_SETUP at a row start)."""
+        from mandel_model import core_run, pixel_start_edges
         assert len(self.frame_starts) == 1, self.frame_starts
         edge0 = self.frame_starts[0] + 1
         n = width * height
         assert len(self.core_runs) == n, \
             f"{len(self.core_runs)} core runs for {n} pixels"
         assert len(self.core_dones) == n
+        busy = [core_run(ex, ey, max_iter)[2] for ex, ey in points]
+        model = pixel_start_edges(width, height, max_iter, busy)
+        stalled = any(c >= self.frame_starts[0] for c in self.fifo_fulls)
+        prev_done = None
         for i, ((cyc, px, py, mi), (ex, ey)) in enumerate(
                 zip(self.core_runs, points)):
-            exp = edge0 + pixel_start_edge(i, width, height, max_iter)
-            assert cyc == exp, f"pixel {i} started at edge {cyc - edge0}, " \
-                f"expected {exp - edge0}"
+            if not stalled:
+                exp = edge0 + model[i]
+                assert cyc == exp, f"pixel {i} started at edge " \
+                    f"{cyc - edge0}, expected {exp - edge0}"
+            elif prev_done is not None:
+                gap = 1 + (width // 2 + 1 if i % width == 0 else 0)
+                assert cyc >= prev_done + gap, \
+                    f"pixel {i} started at edge {cyc - edge0}, before " \
+                    f"pixel {i - 1} was done"
             assert (px, py) == (ex, ey), \
                 f"pixel {i} core input ({px}, {py}), expected ({ex}, {ey})"
             assert mi == max_iter
-            assert self.core_dones[i] == cyc + core_cycles(max_iter), \
-                f"pixel {i} done at +{self.core_dones[i] - cyc}"
-        assert self.busy_falls and self.busy_falls[-1] == \
-            edge0 + frame_cycles(width, height, max_iter), \
+            assert self.core_dones[i] == cyc + busy[i], \
+                f"pixel {i} done at +{self.core_dones[i] - cyc}, " \
+                f"expected +{busy[i]}"
+            prev_done = self.core_dones[i]
+        end = self.core_dones[-1] + 1
+        assert self.busy_falls and self.busy_falls[-1] == end, \
             f"busy fell at edge {self.busy_falls[-1] - edge0}, expected " \
-            f"{frame_cycles(width, height, max_iter)}"
+            f"{end - edge0}"
+        if not stalled:
+            assert end - edge0 == model[-1] + busy[-1] + 1
         if log:
-            log.info("timing ok: %d pixels, frame %d cycles", n,
-                     frame_cycles(width, height, max_iter))
+            log.info("timing ok: %d pixels, frame %d cycles%s", n,
+                     end - edge0, " (stalled by the reader)" if stalled
+                     else "")

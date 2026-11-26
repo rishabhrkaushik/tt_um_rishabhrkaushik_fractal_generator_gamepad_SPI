@@ -10,15 +10,20 @@ read over the SPI stream. For every frame:
     (checks the gamepad navigation arithmetic over hundreds of presses),
   - every pixel is compared with the bit-exact model (render_np),
   - the stream must finish within a few hundred cycles of the model's frame
-    time (no FIFO stalls, correct per-pixel timing at full size).
+    time (from every pixel's run length, which early exit makes depend on
+    the point). Where pixels finish faster than the harness reads them
+    (READ_CYCLES), the FIFO can fill and hold the frame back, so the
+    allowed lateness grows by that read deficit.
 The frames are saved in the format view_frames.py reads, one .npz per frame
 size (out/mandelbrot_frames.npz for 800x480, out/mandelbrot_frames_1920x1080
 .npz), and view_frames.py --save writes out/frame_N.png for all of them.
 
-Jobs run in parallel, longest first; the whole set (~81 G cycles at ~11 M
-cycles/s per job) takes ~25 min of wall time on an 8+ core machine, the
-three N = 1024 frames alone ~18 min each (frames are fixed cost: 30 * N + 1
-cycles per pixel, independent of the image). Run from test/:
+Jobs run in parallel, longest first; the whole set (~31 G cycles at ~11 M
+cycles/s per job) takes ~15 min of wall time on an 8+ core machine, most of
+it the seahorse 16x N=1024 frame (10 G cycles: 84% of its pixels are inside
+the set and run all 1024 iterations). With early exit a pixel takes 30
+cycles per iteration up to its escape, so frame time depends on the image;
+--list shows the model's cycles per job. Run from test/:
 
     python test_stream/test_stream.py                 # all jobs (make full_views)
     python test_stream/test_stream.py --list
@@ -59,6 +64,21 @@ VIEWER = os.path.join(HERE, "view_frames.py")
 # last pixel read (a few slots of 32 cycles after it was pushed).
 STREAM_EARLY = 400
 STREAM_LATE = 400
+# Harness stream read time per pixel: 16 bits at SCK = clk / 2, plus the
+# command/dummy bytes and CS gap of each 256-slot transaction.
+READ_CYCLES = 33
+
+_frames = {}
+
+
+def frame_model(r):
+    """(expected pixels, per-pixel busy cycles) of the frame registers r,
+    both (height, width); cached, as it is used for the job list, the
+    progress estimate and the check."""
+    key = (r.cx, r.cy, r.step, r.max_iter, r.width, r.height)
+    if key not in _frames:
+        _frames[key] = render_np(*key, with_cycles=True)
+    return _frames[key]
 
 
 # --------------------------------------------------------------------------
@@ -158,7 +178,8 @@ class Script:
         return self
 
     def cycles(self):
-        return sum(frame_cycles(r.width, r.height, r.max_iter)
+        return sum(frame_cycles(r.width, r.height, r.max_iter,
+                                frame_model(r)[1].ravel())
                    for _, _, r in self.shots)
 
 
@@ -317,15 +338,18 @@ def check_job(name, script, out_lines, log):
         raw = os.path.join(OUT, f"{shot}.bin")
         px = np.fromfile(raw, dtype="<u2").reshape(r.height, r.width)
         os.remove(raw)
-        exp_px = render_np(r.cx, r.cy, r.step, r.max_iter, r.width, r.height)
+        exp_px, busy = frame_model(r)
         bad = np.argwhere(px != exp_px)
         if len(bad):
             errors.append(f"{shot}: {len(bad)} pixels differ, first (row, "
                           f"col) {bad[:5].tolist()}")
-        fc = frame_cycles(r.width, r.height, r.max_iter)
-        if not fc - STREAM_EARLY <= streams[i] <= fc + STREAM_LATE:
+        fc = frame_cycles(r.width, r.height, r.max_iter, busy.ravel())
+        # Upper bound on how far a slower reader can hold the frame back.
+        deficit = int(np.maximum(0, READ_CYCLES - (busy + 1)).sum())
+        if not (fc - STREAM_EARLY <= streams[i]
+                <= fc + STREAM_LATE + deficit):
             errors.append(f"{shot}: stream took {streams[i]} cycles, frame "
-                          f"model {fc}")
+                          f"model {fc} (+ up to {deficit} read deficit)")
         if status & 1:
             errors.append(f"{shot}: still busy after the last pixel")
         results.append((shot, label, r, px, not len(bad)))

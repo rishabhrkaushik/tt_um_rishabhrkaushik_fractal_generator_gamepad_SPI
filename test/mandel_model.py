@@ -4,7 +4,8 @@
 Everything here mirrors the RTL arithmetic (widths, wrap-around, rounding),
 so the tests can compare every pixel and register value exactly:
 
-  core          mandelbrot_core.v: Q4.24 escape iteration, 30 cycles/iteration
+  core          mandelbrot_core.v: Q4.24 escape iteration, 30 cycles/iteration,
+                                   early exit at the first escaping value
   frame scan    tt_um_example.v:   pixel (col, row) coordinates, Q4.28 mod 16
   registers     tt_um_example.v:   SPI write clamps, gamepad press rules
   timing        tt_um_example.v:   cycle of every pixel start and frame end
@@ -22,8 +23,9 @@ CORE_TWO = 1 << (CORE_F + 1)  # 2.0, the escape bound.
 CORE_MAX = (1 << (CORE_W - 1)) - 1  # Largest / smallest core coordinate.
 CORE_MIN = -(1 << (CORE_W - 1))
 # Core cycles per iteration: two radix-4 Booth products of W/2 steps plus a
-# load cycle each.
+# load cycle each. The new y is known after the first half.
 ITER_CYCLES = 2 * (CORE_W // 2 + 1)
+Y_CYCLES = ITER_CYCLES // 2
 
 # Reset values (tt_um_example.v reset block).
 STEP_RESET = 0x00147000  # 327 * 2^12, 0.0049896
@@ -77,36 +79,54 @@ def pad_report(*buttons):
 # --------------------------------------------------------------------------
 
 def core_cycles(max_iter):
-    """Busy cycles of one core run: ITER_CYCLES (30) per iteration,
-    N = max_iter + 1."""
+    """Busy cycles of the longest core run (a point that does not escape):
+    ITER_CYCLES (30) per iteration, N = max_iter + 1."""
     return ITER_CYCLES * (max_iter + 1)
 
 
 def pixel_period(max_iter):
-    """Cycles between two pixel starts in a row: run + 1 idle (done) cycle."""
+    """Longest time between two pixel starts in a row: the longest run + 1
+    idle (done) cycle."""
     return core_cycles(max_iter) + 1
 
 
-def core_point(cx, cy, max_iter):
-    """(iteration_count, escaped) of the core for Q4.24 (28-bit) inputs.
+def run_cycles(count, escaped, y_out):
+    """Busy cycles of a run that ended in iteration `count`: early exit in
+    the cycle the escaping value is known (y: Y_CYCLES into the iteration,
+    x: at its end), otherwise after the full N = count iterations."""
+    if escaped and y_out:
+        return ITER_CYCLES * (count - 1) + Y_CYCLES
+    return ITER_CYCLES * count
+
+
+def core_run(cx, cy, max_iter):
+    """(iteration_count, escaped, busy cycles) of the core for Q4.24
+    (28-bit) inputs.
 
     Per iteration (both products of the old x, y; exact 28 x 28 Booth
     products, floor >> 24 into 30 bits, + c in 30 bits, escape when the
     30-bit result is outside +/-2.0 (2^25), kept as 28 bits):
-        new y = (wrap28(2x) * y) >> 24 + cy
+        new y = (wrap28(2x) * y) >> 24 + cy      (known first)
         new x = (wrap28(x + y) * wrap28(x - y)) >> 24 + cx
-    Iterations after the escape do not change the result, so stop there.
+    The run ends at the first escaping value.
     """
     W, F, V, TWO = CORE_W, CORE_F, CORE_V, CORE_TWO
     n = max_iter + 1
     x = y = 0
     for k in range(1, n + 1):
         ny = sx(sx((sx(2 * x, W) * y) >> F, V) + cy, V)
+        if ny > TWO or ny < -TWO:
+            return k, True, run_cycles(k, True, True)
         nx = sx(sx((sx(x + y, W) * sx(x - y, W)) >> F, V) + cx, V)
-        if ny > TWO or ny < -TWO or nx > TWO or nx < -TWO:
-            return k, True
+        if nx > TWO or nx < -TWO:
+            return k, True, run_cycles(k, True, False)
         x, y = sx(nx, W), sx(ny, W)
-    return n, False
+    return n, False, run_cycles(n, False, False)
+
+
+def core_point(cx, cy, max_iter):
+    """(iteration_count, escaped) of the core for Q4.24 inputs."""
+    return core_run(cx, cy, max_iter)[:2]
 
 
 def core_input(v_q4_28):
@@ -146,10 +166,12 @@ def render(cx, cy, step, max_iter, width, height):
             for px, py in frame_points(cx, cy, step, width, height)]
 
 
-def render_np(cx, cy, step, max_iter, width, height):
+def render_np(cx, cy, step, max_iter, width, height, with_cycles=False):
     """Same as render(), vectorised with numpy; returns a (height, width)
-    uint16 array. Used for the full-size frames. int64 is enough: before a
-    point escapes, |x|, |y| <= 2.0 and the products are < 2^55."""
+    uint16 array, and with with_cycles also a (height, width) int64 array of
+    each pixel's core busy cycles (run_cycles). Used for the full-size
+    frames. int64 is enough: before a point escapes, |x|, |y| <= 2.0 and
+    the products are < 2^55."""
     import numpy as np
 
     def wrap(a, bits):
@@ -165,15 +187,20 @@ def render_np(cx, cy, step, max_iter, width, height):
     ccy = np.broadcast_to(py[:, None], (height, width)).ravel().copy()
 
     out = np.zeros(ccx.size, dtype=np.uint16)
+    cyc = np.full(ccx.size, core_cycles(max_iter), dtype=np.int64)
     idx = np.arange(ccx.size)
     x = np.zeros_like(ccx)
     y = np.zeros_like(ccx)
     for k in range(1, max_iter + 2):
         ny = wrap(wrap((wrap(2 * x, W) * y) >> F, V) + ccy, V)
         nx = wrap(wrap((wrap(x + y, W) * wrap(x - y, W)) >> F, V) + ccx, V)
-        esc = (np.abs(ny) > TWO) | (np.abs(nx) > TWO)
+        y_out = np.abs(ny) > TWO
+        esc = y_out | (np.abs(nx) > TWO)
         if esc.any():
             out[idx[esc]] = k
+            cyc[idx[esc]] = np.where(y_out[esc],
+                                     ITER_CYCLES * (k - 1) + Y_CYCLES,
+                                     ITER_CYCLES * k)
             keep = ~esc
             idx, x, y = idx[keep], wrap(nx[keep], W), wrap(ny[keep], W)
             ccx, ccy = ccx[keep], ccy[keep]
@@ -181,6 +208,8 @@ def render_np(cx, cy, step, max_iter, width, height):
             x, y = wrap(nx, W), wrap(ny, W)
         if idx.size == 0:
             break
+    if with_cycles:
+        return out.reshape(height, width), cyc.reshape(height, width)
     return out.reshape(height, width)
 
 
@@ -190,25 +219,52 @@ def render_np(cx, cy, step, max_iter, width, height):
 # Edge 0 is the rising clock edge that samples frame_start. ROW_SETUP moves
 # py down height/2 steps (+1 cycle), then px left width/2 steps (+1 cycle),
 # so RENDER starts after edge h/2 + w/2 + 2 and the first core start is
-# sampled one edge later. Pixels in a row start one pixel_period apart; the
-# start of a row adds a ROW_SETUP of w/2 + 1 cycles. The status busy bit
-# falls one edge after the last pixel's final core cycle (its done cycle).
+# sampled one edge later. Each pixel takes its core run (busy cycles, see
+# run_cycles: early exit makes it depend on the point) + 1 idle (done)
+# cycle, in which the next pixel of the row starts; the start of a row adds
+# a ROW_SETUP of w/2 + 1 cycles. The status busy bit falls one edge after
+# the last pixel's final core cycle (its done cycle).
+#
+# busy is the per-pixel busy cycles in stream order (a flat sequence, e.g.
+# frame_busy() or render_np(..., with_cycles=True)[1].ravel()); None means
+# every pixel runs all N iterations (the longest frame).
 
 def first_start_edge(width, height):
     return height // 2 + width // 2 + 3
 
 
-def pixel_start_edge(index, width, height, max_iter):
-    row, col = divmod(index, width)
+def frame_busy(cx, cy, step, max_iter, width, height):
+    """Busy cycles of every pixel of a frame, stream order (small frames)."""
+    return [core_run(px, py, max_iter)[2]
+            for px, py in frame_points(cx, cy, step, width, height)]
+
+
+def pixel_start_edges(width, height, max_iter, busy=None):
+    """Start edge of every pixel (stream order) when the FIFO never fills."""
+    if busy is None:
+        busy = [core_cycles(max_iter)] * (width * height)
+    edges = []
+    e = first_start_edge(width, height)
+    for i, b in enumerate(busy):
+        if i and i % width == 0:
+            e += width // 2 + 1  # ROW_SETUP before each row after the first.
+        edges.append(e)
+        e += b + 1
+    return edges
+
+
+def frame_cycles(width, height, max_iter, busy=None):
+    """Edges from the frame_start edge to the edge after which busy is 0,
+    when the FIFO never fills. busy=None: the longest frame (no pixel
+    escapes)."""
+    if busy is None:
+        return (first_start_edge(width, height)
+                + width * height * pixel_period(max_iter)
+                + (height - 1) * (width // 2 + 1))
+    import numpy as np
     return (first_start_edge(width, height)
-            + (row * width + col) * pixel_period(max_iter)
-            + row * (width // 2 + 1))
-
-
-def frame_cycles(width, height, max_iter):
-    """Edges from the frame_start edge to the edge after which busy is 0."""
-    return (pixel_start_edge(width * height - 1, width, height, max_iter)
-            + pixel_period(max_iter))
+            + int(np.sum(np.asarray(busy, dtype=np.int64))) + width * height
+            + (height - 1) * (width // 2 + 1))
 
 
 # --------------------------------------------------------------------------
