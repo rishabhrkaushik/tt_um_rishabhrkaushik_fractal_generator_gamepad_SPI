@@ -23,8 +23,8 @@ STEP_MAX = 1 << 30
 
 
 
-# Core cycles per iteration: two 17-cycle radix-2 shift-add multiplications.
-CYCLES_PER_ITER = 34
+# Core cycles per iteration: two 9-cycle radix-4 Booth multiplications.
+CYCLES_PER_ITER = 18
 
 
 def cycles_per_result(max_iteration=MAX_ITERATION):

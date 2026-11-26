@@ -2,8 +2,8 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// Sequential escape calculation with one radix-2 shift-add multiplier: one
-// iteration every 34 clock cycles.
+// Sequential escape calculation with one radix-4 (Booth) shift-add
+// multiplier: one iteration every 18 clock cycles.
 // Coordinates are signed Q4.12 values.
 //
 // Protocol:
@@ -14,7 +14,7 @@
 //     cycle that reads them). They may change from the cycle after.
 //   - max_iteration is the iteration count minus 1: 0 .. 1023 means
 //     N = 1 .. 1024 iterations. It is not latched either. With a stable
-//     input the core runs exactly 34 * N cycles (it does not stop early;
+//     input the core runs exactly 18 * N cycles (it does not stop early;
 //     after escaping, the remaining iterations are ignored). If it changes
 //     during a point, the run ends after the first iteration whose number is
 //     > max_iteration, so it never runs past the new limit.
@@ -45,15 +45,15 @@ module mandelbrot_core (
 
   // Each iteration is two signed 16 x 16 multiplications, both of the old
   // x and y:
-  //   product 0 (sel = 0): (2x) * y        -> new y = 2xy / 2^12 + cy
+  //   product 0 (sel = 0): (2x) * y          -> new y = 2xy / 2^12 + cy
   //   product 1 (sel = 1): (x + y) * (x - y) -> new x = (x^2 - y^2) / 2^12 + cx
   // Both are exact and rounded toward minus infinity, so the results are
   // bit-identical to the squarer form (x + y)^2 - (x - y)^2 = 4xy.
   //
-  // Each product takes 17 cycles: bcnt = 0 .. 15 adds multiplier bit bcnt
-  // (bit 15, the sign bit, is subtracted), and bcnt = 16 uses the finished
-  // product and loads the multiplier of the next product. The start cycle
-  // loads the first one, so a point is 34 * N busy cycles.
+  // Each product takes 9 cycles: bcnt = 0 .. 7 adds radix-4 Booth digit
+  // bcnt of the multiplier, and bcnt = 8 uses the finished product and
+  // loads the multiplier of the next product. The start cycle loads the
+  // first one, so a point is 18 * N busy cycles.
   //
   // Ranges: before a point escapes, |x|, |y| <= 2.0 (8192), because an
   // iteration whose new x or y fails the escape test ends the point. So
@@ -61,14 +61,16 @@ module mandelbrot_core (
   // the products are <= 2^28. After escaping, x and y may overflow, but
   // those iterations no longer affect the result.
   reg sel;
-  reg [4:0] bcnt;
-  wire load = bcnt[4];  // bcnt == 16.
+  reg [3:0] bcnt;
+  wire load = bcnt[3];  // bcnt == 8.
 
-  // Product register, shifted right one bit per step: hi accumulates the
-  // multiplicand, lo starts with the multiplier and fills with product bits.
-  // After 16 steps {hi, lo} is the 32-bit product.
+  // Product register, shifted right two bits per step: hi accumulates the
+  // multiples of the multiplicand, lo starts with the multiplier and fills
+  // with product bits. After 8 steps {hi, lo} is the 32-bit product.
+  // b_prev is the multiplier bit just below lo[0] (0 below bit 0).
   reg signed [15:0] hi;
   reg [15:0] lo;
+  reg b_prev;
 
   // One adder makes x + y (multiplicand of product 1, while it runs) and
   // x - y (its multiplier, loaded at the end of product 0).
@@ -78,11 +80,21 @@ module mandelbrot_core (
 
   wire signed [15:0] mcand = sel ? xy : {x[14:0], 1'b0};
 
-  // Shift-add step: hi +/- multiplicand when the multiplier bit is set.
-  // Both are sign-extended to 17 bits, so the sum never overflows.
-  wire sub = bcnt[3:0] == 4'd15;
-  wire [16:0] addend = {mcand[15], mcand} & {17{lo[0]}};
-  wire [16:0] acc = {hi[15], hi} + (addend ^ {17{sub}}) + {16'd0, sub};
+  // Booth digit from multiplier bits {lo[1], lo[0], b_prev}:
+  //   000, 111: 0    001, 010: +1    011: +2    100: -2    101, 110: -1
+  // A negative digit adds the inverted multiple plus a carry-in (111 adds
+  // ~0 + 1 = 0).
+  wire booth_neg = lo[1];
+  wire booth_one = lo[0] ^ b_prev;
+  wire booth_two = (lo[1] ^ lo[0]) & (lo[0] ~^ b_prev);
+  wire [17:0] mcand_ext = {{2{mcand[15]}}, mcand};
+  wire [17:0] multiple = ({18{booth_one}} & mcand_ext) |
+                         ({18{booth_two}} & {mcand_ext[16:0], 1'b0});
+
+  // Shift-add step. |hi| <= |multiplicand| / 2 and |multiple| <= 2 *
+  // |multiplicand|, so the 18-bit sum never overflows.
+  wire [17:0] acc = {{2{hi[15]}}, hi} + (multiple ^ {18{booth_neg}}) +
+                    {17'd0, booth_neg};
 
   // Rescale (floor division by 2^12) and add c. Only meaningful at load.
   // 18 bits hold any pre-escape result: |2xy / 2^12| <= 32768 and
@@ -107,9 +119,11 @@ module mandelbrot_core (
     if (!busy || load) begin
       hi <= 16'sd0;
       lo <= !busy ? 16'd0 : sel ? y_new : xy;
+      b_prev <= 1'b0;
     end else begin
-      hi <= acc[16:1];
-      lo <= {acc[0], lo[15:1]};
+      hi <= acc[17:2];
+      lo <= {acc[1:0], lo[15:2]};
+      b_prev <= lo[1];
     end
   end
 
@@ -130,14 +144,14 @@ module mandelbrot_core (
         y <= 16'sd0;
         step <= 11'd1;
         sel <= 1'b0;
-        bcnt <= 5'd0;
+        bcnt <= 4'd0;
         busy <= 1'b1;
         escaped <= 1'b0;
       end
     end else if (!load) begin
-      bcnt <= bcnt + 5'd1;
+      bcnt <= bcnt + 4'd1;
     end else begin
-      bcnt <= 5'd0;
+      bcnt <= 4'd0;
       sel <= !sel;
 
       if (!sel) begin

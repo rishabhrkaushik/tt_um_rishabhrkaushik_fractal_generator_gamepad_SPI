@@ -234,8 +234,8 @@ module tt_um_example (
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
   // cycles). Before the first row py is first moved down by height/2 steps in
   // the same way (height/2 + 1 more cycles; the adder is shared, so px and py
-  // take turns). Each pixel then takes one core run (34 * N + 1 cycles for N =
-  // max_iter + 1 iterations, 545 after reset).
+  // take turns). Each pixel then takes one core run (18 * N + 1 cycles for N =
+  // max_iter + 1 iterations, 289 after reset).
   //
   // The core does not latch its inputs: it reads px/py (and max_iter) for the
   // whole run. So px/py only move on to the next pixel in the core's last
@@ -289,7 +289,7 @@ module tt_um_example (
   // The running pixel's last cycle, if it belongs to the current frame.
   wire pixel_last = core_last && !drop_pixel;
   // Start a new pixel whenever the core is idle during RENDER. Each pixel
-  // takes 1 load cycle + 34 cycles per iteration. A pixel only starts
+  // takes 1 load cycle + 18 cycles per iteration. A pixel only starts
   // if the stream FIFO will have room for its result, so the frame waits for
   // a slow SPI master instead of losing pixels. No pixel starts on a frame
   // start or stop: it would use the old frame's px/py, and on a start it
