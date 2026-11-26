@@ -15,9 +15,10 @@ The frames are saved in the format view_frames.py reads, one .npz per frame
 size (out/mandelbrot_frames.npz for 800x480, out/mandelbrot_frames_1920x1080
 .npz), and view_frames.py --save writes out/frame_N.png for all of them.
 
-Jobs run in parallel, longest first; the whole set takes ~13 min of wall
-time on an 8+ core machine (frames are fixed cost: 30 * N + 1 cycles per
-pixel, independent of the image). Run from test/:
+Jobs run in parallel, longest first; the whole set (~81 G cycles at ~11 M
+cycles/s per job) takes ~25 min of wall time on an 8+ core machine, the
+three N = 1024 frames alone ~18 min each (frames are fixed cost: 30 * N + 1
+cycles per pixel, independent of the image). Run from test/:
 
     python test_stream/test_stream.py                 # all jobs (make full_views)
     python test_stream/test_stream.py --list

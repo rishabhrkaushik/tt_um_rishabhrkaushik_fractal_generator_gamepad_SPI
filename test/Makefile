@@ -39,8 +39,8 @@ VERILOG_SOURCES += $(PWD)/tb.v
 TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix.
-# Tests 1-3 (fast, ~1.5 min): SPI, gamepad, small views. Test 4 (full-size
-# views recorded from the SPI stream, Verilator, ~13 min) runs with
+# Tests 1-3 (fast, ~2.5 min): SPI, gamepad, small views. Test 4 (full-size
+# views recorded from the SPI stream, Verilator, ~25 min) runs with
 # `make full_views` (test_stream/test_stream.py).
 COCOTB_TEST_MODULES ?= test_1_spi,test_2_gamepad,test_3_small_views
 
