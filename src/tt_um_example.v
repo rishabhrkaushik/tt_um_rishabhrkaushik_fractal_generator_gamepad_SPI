@@ -28,6 +28,7 @@ module tt_um_example (
 
   // Gamepad Pmod on ui_in[4] (latch), ui_in[5] (clk) and ui_in[6] (data).
   wire pad_start;
+  wire pad_select;
   wire pad_up;
   wire pad_down;
   wire pad_left;
@@ -45,7 +46,7 @@ module tt_um_example (
     .pmod_data(ui_in[6]),
     .b(pad_b),
     .y(pad_y),
-    .select(),
+    .select(pad_select),
     .start(pad_start),
     .up(pad_up),
     .down(pad_down),
@@ -61,9 +62,11 @@ module tt_um_example (
   // A press is a 0 -> 1 change of a button in the latched gamepad report.
   // Holding a button acts once; repeated reports with the button still held
   // do not act again. Presses are ignored in SPI mode.
-  // {y, a, b, x, start, up, down, left, right} from the previous cycle.
-  reg [8:0] pad_prev;
+  // {select, y, a, b, x, start, up, down, left, right} from the previous
+  // cycle.
+  reg [9:0] pad_prev;
   wire pad_en = !spi_mode;
+  wire select_pressed = pad_en && pad_select && !pad_prev[9];
   wire y_pressed     = pad_en && pad_y     && !pad_prev[8];
   wire a_pressed     = pad_en && pad_a     && !pad_prev[7];
   wire b_pressed     = pad_en && pad_b     && !pad_prev[6];
@@ -76,9 +79,11 @@ module tt_um_example (
 
   // A report acts over two cycles, so that one adder serves both cx and cy
   // (see the shared adder below): up/down move cy and A/Y change max_iter in
-  // the press cycle; left/right move cx, X/B change step and Start starts
-  // the frame one cycle later. Both moves of a diagonal press therefore use
-  // the old step, and Start renders the moved centre with the new step.
+  // the press cycle; left/right move cx, X/B change step, Select toggles
+  // Julia mode and Start starts the frame one cycle later. Both moves of a
+  // diagonal press therefore use the old step, and Start renders the moved
+  // centre with the new step and mode.
+  reg select_pressed_d;
   reg right_pressed_d;
   reg left_pressed_d;
   reg x_pressed_d;
@@ -98,16 +103,21 @@ module tt_um_example (
   //   4 width     bits 10:0; writes of 0 store 1
   //   5 height    bits 10:0; writes of 0 store 1
   //   6 ctrl      write bit 0: 1 starts a frame (clears the stream), 0 stops
-  //               it. Read: bit 0 busy (frame or its last pixel still
-  //               running), bit 1 SPI mode, bits 11:8 pixels in the stream
-  //               FIFO.
+  //               it; bit 1: fractal, 0 Mandelbrot, 1 Julia. Read: bit 0
+  //               busy (frame or its last pixel still running), bit 1 SPI
+  //               mode, bit 2 Julia, bits 10:8 pixels in the stream FIFO.
   //   7 stream    read only: 16 bits (2 bytes, MSB first) per pixel, 0xFFFF
   //               when none is ready.
-  // Writes to registers 0..5 stop a running frame, like gamepad changes.
+  //   8 jx        signed Q4.28 Julia constant, real part; bits 3:0 are not
+  //               stored (read as 0)
+  //   9 jy        signed Q4.28 Julia constant, imaginary part, likewise
+  //   10..15      read as ctrl; writes are ignored
+  // Writes to registers 0..5, 8 and 9 stop a running frame, like gamepad
+  // changes.
   // Writes only act in SPI mode; reads (including the stream) work in both.
   wire        spi_req_toggle;
   wire        spi_req_write;
-  wire [2:0]  spi_req_addr;
+  wire [3:0]  spi_req_addr;
   wire        spi_req_take;
   wire        spi_req_pop;
   wire [31:0] spi_wr_data;
@@ -136,14 +146,16 @@ module tt_um_example (
   wire spi_req  = req_sync[2] != req_sync[1];
   wire spi_wr   = spi_req && spi_req_write && spi_mode;
   wire spi_rd   = spi_req && !spi_req_write;
-  wire wr_cx    = spi_wr && spi_req_addr == 3'd0;
-  wire wr_cy    = spi_wr && spi_req_addr == 3'd1;
-  wire wr_step  = spi_wr && spi_req_addr == 3'd2;
-  wire wr_iter  = spi_wr && spi_req_addr == 3'd3;
-  wire wr_width = spi_wr && spi_req_addr == 3'd4;
-  wire wr_hght  = spi_wr && spi_req_addr == 3'd5;
-  wire wr_ctrl  = spi_wr && spi_req_addr == 3'd6;
-  wire spi_param_wr = spi_wr && spi_req_addr <= 3'd5;
+  wire wr_cx    = spi_wr && spi_req_addr == 4'd0;
+  wire wr_cy    = spi_wr && spi_req_addr == 4'd1;
+  wire wr_step  = spi_wr && spi_req_addr == 4'd2;
+  wire wr_iter  = spi_wr && spi_req_addr == 4'd3;
+  wire wr_width = spi_wr && spi_req_addr == 4'd4;
+  wire wr_hght  = spi_wr && spi_req_addr == 4'd5;
+  wire wr_ctrl  = spi_wr && spi_req_addr == 4'd6;
+  wire wr_jx    = spi_wr && spi_req_addr == 4'd8;
+  wire wr_jy    = spi_wr && spi_req_addr == 4'd9;
+  wire spi_param_wr = spi_wr && (spi_req_addr <= 4'd5 || wr_jx || wr_jy);
   // A step of 0 would render every pixel at the centre and a negative one a
   // mirrored frame, so writes saturate to the gamepad's 1 .. 2^30 instead.
   wire wr_step_low  = spi_wr_data[31] || spi_wr_data[30:0] == 31'd0;
@@ -214,10 +226,29 @@ module tt_um_example (
   wire signed [31:0] cy_next = wr_cy  ? spi_wr_data :
                                move_y ? add_sum : cy_q4_28;
 
+  // Fractal. Mandelbrot (julia = 0, after reset): z0 = 0, c = pixel.
+  // Julia (julia = 1): z0 = pixel, c = jx + jy*i. Select toggles it; when it
+  // enters Julia mode, the frame centre (with the cx move of the same
+  // report) becomes the Julia constant, and the view stays where it is.
+  // In SPI mode every ctrl write sets it from bit 1, and jx/jy are written
+  // directly. The Julia constant is kept at the core's Q4.24 precision.
+  reg julia;
+  reg signed [27:0] jx;
+  reg signed [27:0] jy;
+  wire julia_toggle = select_pressed_d;
+  wire julia_enter  = julia_toggle && !julia;
+  wire julia_next   = wr_ctrl      ? spi_wr_data[1] :
+                      julia_toggle ? !julia : julia;
+  // The core reads c (julia, jx, jy) throughout a pixel, so a pixel that
+  // is running when any of them changes is dropped (see drop_pixel).
+  wire julia_change = julia_toggle || wr_jx || wr_jy ||
+                      (wr_ctrl && spi_wr_data[1] != julia);
+
   // Frame start/stop from the gamepad or (in SPI mode) the ctrl register.
   wire frame_start = start_pressed_d || (wr_ctrl && spi_wr_data[0]);
   wire frame_stop  = move_x || move_y || step_change || iter_change ||
-                     spi_param_wr || (wr_ctrl && !spi_wr_data[0]);
+                     julia_toggle || spi_param_wr ||
+                     (wr_ctrl && !spi_wr_data[0]);
 
   // Frame scan. Pressing Start renders width x height pixels, row by row, from
   // (cx - width/2 * step, cy - height/2 * step) up to
@@ -307,8 +338,9 @@ module tt_um_example (
   always @(posedge clk) begin
     mode_sync <= {mode_sync[0], ui_in[7]};
     req_sync <= {req_sync[1:0], spi_req_toggle};
-    pad_prev <= {pad_y, pad_a, pad_b, pad_x, pad_start, pad_up, pad_down,
-                 pad_left, pad_right};
+    pad_prev <= {pad_select, pad_y, pad_a, pad_b, pad_x, pad_start, pad_up,
+                 pad_down, pad_left, pad_right};
+    select_pressed_d <= select_pressed;
     right_pressed_d <= right_pressed;
     left_pressed_d <= left_pressed;
     x_pressed_d <= x_pressed;
@@ -318,6 +350,12 @@ module tt_um_example (
     max_iter <= max_iter_next;
     cx_q4_28 <= cx_next;
     cy_q4_28 <= cy_next;
+    julia <= julia_next;
+    // cy moved in the press cycle, cx moves now (cx_next).
+    if (julia_enter || wr_jx) jx <= julia_enter ? cx_next[31:4] :
+                                                 spi_wr_data[31:4];
+    if (julia_enter || wr_jy) jy <= julia_enter ? cy_q4_28[31:4] :
+                                                 spi_wr_data[31:4];
     if (wr_width) width <= wr_width_value;
     if (wr_hght) height <= wr_hght_value;
 
@@ -372,7 +410,8 @@ module tt_um_example (
       max_iter <= 10'd15;  // 16 iterations.
       mode_sync <= 2'b0;
       req_sync <= 3'b0;
-      pad_prev <= 9'b0;
+      pad_prev <= 10'b0;
+      select_pressed_d <= 1'b0;
       right_pressed_d <= 1'b0;
       left_pressed_d <= 1'b0;
       x_pressed_d <= 1'b0;
@@ -380,6 +419,9 @@ module tt_um_example (
       start_pressed_d <= 1'b0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
+      julia <= 1'b0;
+      jx <= 28'sd0;
+      jy <= 28'sd0;
       state <= IDLE;
     end
   end
@@ -389,14 +431,21 @@ module tt_um_example (
   wire signed [27:0] px = px_q4_28[31:4];
   wire signed [27:0] py = py_q4_28[31:4];
   wire [10:0] iteration_count;
+  // Mandelbrot: z0 = 0, c = pixel. Julia: z0 = pixel, c = (jx, jy).
+  wire signed [27:0] core_zx0 = px & {28{julia}};
+  wire signed [27:0] core_zy0 = py & {28{julia}};
+  wire signed [27:0] core_cx  = julia ? jx : px;
+  wire signed [27:0] core_cy  = julia ? jy : py;
   wire escaped;
 
   mandelbrot_core core (
     .clk(clk),
     .rst_n(rst_n),
     .start(core_start),
-    .cx(px),
-    .cy(py),
+    .zx0(core_zx0),
+    .zy0(core_zy0),
+    .cx(core_cx),
+    .cy(core_cy),
     .max_iteration(max_iter),
     .busy(core_busy),
     .last(core_last),
@@ -436,7 +485,7 @@ module tt_um_example (
   // fetch (the start of a stream read) forgets an unconfirmed take, so a
   // pixel that was loaded but not completely sent before CS_N went high is
   // sent again. 0xFFFF filler is never taken or popped.
-  wire stream_req = spi_rd && spi_req_addr == 3'd7;
+  wire stream_req = spi_rd && spi_req_addr == 4'd7;
   wire stream_pop = stream_req && spi_req_pop;
   wire fifo_pop   = stream_pop && taken;
   wire taken_next = stream_req && spi_req_take && rd_valid;
@@ -448,18 +497,20 @@ module tt_um_example (
   // core_done counts too: the core is no longer busy in that cycle, but its
   // pixel only reaches fifo_count on the next edge.
   wire busy = state != IDLE || ((core_busy || core_done) && !drop_pixel);
-  wire [31:0] status = {21'd0, fifo_count, 6'd0, spi_mode, busy};
+  wire [31:0] status = {21'd0, fifo_count, 5'd0, julia, spi_mode, busy};
 
   reg [31:0] reg_rd;
   always @* begin
     case (spi_req_addr)
-      3'd0:    reg_rd = cx_q4_28;
-      3'd1:    reg_rd = cy_q4_28;
-      3'd2:    reg_rd = step;
-      3'd3:    reg_rd = {22'd0, max_iter};
-      3'd4:    reg_rd = {21'd0, width};
-      3'd5:    reg_rd = {21'd0, height};
-      default: reg_rd = status;  // 3'd7 (stream) is handled separately.
+      4'd0:    reg_rd = cx_q4_28;
+      4'd1:    reg_rd = cy_q4_28;
+      4'd2:    reg_rd = step;
+      4'd3:    reg_rd = {22'd0, max_iter};
+      4'd4:    reg_rd = {21'd0, width};
+      4'd5:    reg_rd = {21'd0, height};
+      4'd8:    reg_rd = {jx, 4'd0};
+      4'd9:    reg_rd = {jy, 4'd0};
+      default: reg_rd = status;  // 4'd7 (stream) is handled separately.
     endcase
   end
 
@@ -470,7 +521,7 @@ module tt_um_example (
   // spi_rd_data has no reset: the SPI side only sends it after a read
   // request has loaded it.
   always @(posedge clk) begin
-    if (frame_start) drop_pixel <= core_busy;
+    if (frame_start || julia_change) drop_pixel <= core_busy;
     else if (core_done) drop_pixel <= 1'b0;
 
     if (stream_req) begin

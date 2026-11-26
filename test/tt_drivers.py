@@ -168,7 +168,7 @@ class Spi:
 
     async def write(self, addr, *values, cmd_extra=0, **kw):
         """Write burst starting at addr (4 bytes per value, MSB first)."""
-        data = [addr & 7 | cmd_extra & 0x78]
+        data = [addr & 0xF | cmd_extra & 0x70]
         for v in values:
             data += list((v & 0xFFFFFFFF).to_bytes(4, "big"))
         rx = await self.xfer(data, **kw)
@@ -176,7 +176,7 @@ class Spi:
 
     async def read(self, addr, count=1, cmd_extra=0, **kw):
         """Read burst of `count` 32-bit registers starting at addr."""
-        rx = await self.xfer([0x80 | addr & 7 | cmd_extra & 0x78]
+        rx = await self.xfer([0x80 | addr & 0xF | cmd_extra & 0x70]
                              + [0] * (1 + 4 * count), **kw)
         assert rx[0] == 0 and rx[1] == 0, \
             f"MISO must be 0 during command/dummy bytes, got {rx[:2]}"
@@ -187,10 +187,15 @@ class Spi:
         return (await self.read(addr, 1, **kw))[0]
 
     async def status(self, **kw):
-        """ctrl read: (busy, spi_mode, fifo_count)."""
+        """ctrl read: (busy, spi_mode, fifo_count). Bit 2 (Julia) is
+        returned by julia()."""
         v = await self.read1(REG_CTRL, **kw)
-        assert v & ~0xF03 == 0, f"status reserved bits set: {v:#x}"
+        assert v & ~0x707 == 0, f"status reserved bits set: {v:#x}"
         return v & 1, (v >> 1) & 1, (v >> 8) & 0xF
+
+    async def julia(self, **kw):
+        """ctrl read bit 2: Julia mode."""
+        return (await self.read1(REG_CTRL, **kw) >> 2) & 1
 
     async def stream(self, slots, nbits=None, **kw):
         """Stream read of `slots` 16-bit slots (0xFFFF = no pixel)."""
@@ -200,8 +205,8 @@ class Spi:
         assert rx[0] == 0 and rx[1] == 0
         return [(rx[i] << 8) | rx[i + 1] for i in range(2, len(rx) - 1, 2)]
 
-    async def start_frame(self):
-        await self.write(REG_CTRL, 1)
+    async def start_frame(self, julia=False):
+        await self.write(REG_CTRL, 1 | (2 if julia else 0))
 
     async def stop_frame(self):
         await self.write(REG_CTRL, 0)
@@ -287,7 +292,8 @@ class RtlMonitor:
     """RTL only: records, as tb.clock_count values, every frame start (the
     cycle before the edge that samples frame_start, so that edge is
     cycle + 1), every top-level core run start (the edge that sampled
-    core_start, with the px/py/max_iter it reads), every core done pulse
+    core_start, with the pixel px/py and the max_iter it reads; in Julia
+    mode px/py are the core's z0 and its c is jx/jy), every core done pulse
     (cycle after the run's final edge), every fall of the status busy
     bit (the edge after which it is 0) and every fall of fifo_room (a full
     stream FIFO, which can delay the next pixel start)."""
@@ -324,8 +330,9 @@ class RtlMonitor:
         while True:
             await core.busy.rising_edge
             await ReadOnly()
-            self.core_runs.append((self.tt.cycle, core.cx.value.to_signed(),
-                                   core.cy.value.to_signed(),
+            self.core_runs.append((self.tt.cycle,
+                                   self.top.px.value.to_signed(),
+                                   self.top.py.value.to_signed(),
                                    int(core.max_iteration.value)))
 
     async def _core_dones(self):
@@ -346,7 +353,8 @@ class RtlMonitor:
             await ReadOnly()
             self.fifo_fulls.append(self.tt.cycle)
 
-    def check_frame(self, points, width, height, max_iter, log=None):
+    def check_frame(self, points, width, height, max_iter, log=None,
+                    julia=None):
         """Check one complete frame against the timing model, relative to
         the frame_start edge: every pixel's px/py/max_iter, its run length
         (early exit: per point, from core_run) and the busy fall after the
@@ -354,14 +362,14 @@ class RtlMonitor:
         is exact too; otherwise a start may be later than the model (the
         reader held the frame back), but never before the previous pixel's
         done cycle (+ ROW_SETUP at a row start)."""
-        from mandel_model import core_run, pixel_start_edges
+        from mandel_model import pixel_run, pixel_start_edges
         assert len(self.frame_starts) == 1, self.frame_starts
         edge0 = self.frame_starts[0] + 1
         n = width * height
         assert len(self.core_runs) == n, \
             f"{len(self.core_runs)} core runs for {n} pixels"
         assert len(self.core_dones) == n
-        busy = [core_run(ex, ey, max_iter)[2] for ex, ey in points]
+        busy = [pixel_run(ex, ey, max_iter, julia)[2] for ex, ey in points]
         model = pixel_start_edges(width, height, max_iter, busy)
         stalled = any(c >= self.frame_starts[0] for c in self.fifo_fulls)
         prev_done = None

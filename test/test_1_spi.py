@@ -11,9 +11,10 @@ import random
 import cocotb
 from cocotb.triggers import ReadOnly
 
-from mandel_model import (MAX_ITER_RESET, REG_CTRL, REG_CX, REG_CY,
-                          REG_HEIGHT, REG_ITER, REG_STEP, REG_STREAM,
-                          REG_WIDTH, STEP_RESET, Regs, q4_28, render, u32)
+from mandel_model import (CTRL_JULIA, CTRL_START, MAX_ITER_RESET, REG_CTRL,
+                          REG_CX, REG_CY, REG_HEIGHT, REG_ITER, REG_JX,
+                          REG_JY, REG_STEP, REG_STREAM, REG_WIDTH,
+                          STEP_RESET, Regs, q4_28, render, u32)
 from tt_drivers import RTL, RtlMonitor, Spi, TT
 
 RESET_REGS = [0, 0, STEP_RESET, MAX_ITER_RESET, 800, 480]
@@ -24,13 +25,20 @@ SMALL = dict(cx=q4_28(-0.71), cy=q4_28(0.31), step=q4_28(0.01), max_iter=31,
              width=4, height=3)
 
 
+def status_value(regs, spi_mode=True, busy=0, fifo=0):
+    return (fifo << 8) | (int(regs.julia) << 2) | (int(spi_mode) << 1) | busy
+
+
 async def check_all_regs(tt, regs, spi_mode=True, busy=0, fifo=0):
-    """Burst-read registers 0..6 and compare with the model."""
-    got = await tt.spi.read(REG_CX, 7)
-    exp = [regs.read(a) for a in range(6)] + \
-        [(fifo << 8) | (int(spi_mode) << 1) | busy]
+    """Burst-read registers 0..6, then 8..15 and 0 (10..15 read as ctrl,
+    the address wraps after 15), and compare with the model."""
+    status = status_value(regs, spi_mode, busy, fifo)
+    got = await tt.spi.read(REG_CX, 7) + await tt.spi.read(REG_JX, 9)
+    addrs = list(range(7)) + list(range(8, 16)) + [0]
+    exp = [regs.read(a) if a < 6 or a in (REG_JX, REG_JY) else status
+           for a in addrs]
     assert got == exp, "registers " + ", ".join(
-        f"{a}: {g:#x}/{e:#x}" for a, (g, e) in enumerate(zip(got, exp))
+        f"{a}: {g:#x}/{e:#x}" for a, g, e in zip(addrs, got, exp)
         if g != e)
 
 
@@ -71,6 +79,9 @@ async def spi_01_reset_values_and_pins(dut):
     assert await tt.spi.read(REG_CX, 7) == RESET_REGS + [0b10]
     for addr, v in enumerate(RESET_REGS + [0b10]):
         assert await tt.spi.read1(addr) == v, f"register {addr}"
+    # Julia constant 0, Mandelbrot mode; 10..15 read as ctrl.
+    assert await tt.spi.read(REG_JX, 8) == [0, 0] + [0b10] * 6
+    await check_all_regs(tt, Regs())
     assert await tt.spi.stream(6) == [0xFFFF] * 6, "idle stream"
 
     await tt.set_mode(False)
@@ -123,8 +134,27 @@ async def spi_02_register_write_read(dut):
             await wr(addr, v)
     await check_all_regs(tt, regs)
 
-    # Writes to the read-only addresses change nothing.
+    # jx/jy: bits 31:4 stored (Q4.24), bits 3:0 read as 0.
+    for addr in (REG_JX, REG_JY):
+        for v in patterns + walking:
+            await wr(addr, v)
+        await check_all_regs(tt, regs)
+
+    # ctrl bit 1 sets the fractal (status bit 2) on every ctrl write, with
+    # or without a start; other bits are ignored.
+    for v in (CTRL_JULIA, 0, 0xFFFFFFFE, 0xFFFFFFFC, CTRL_JULIA, 0x5,
+              0xFFFFFFFF, 0x1):
+        await tt.spi.write(REG_CTRL, v)
+        regs.spi_write(REG_CTRL, v)
+        assert await tt.spi.julia() == int(regs.julia), f"ctrl {v:#x}"
+        if v & CTRL_START:  # Started: stop again, keeping the fractal.
+            await tt.spi.write(REG_CTRL, v & ~CTRL_START)
+        await check_all_regs(tt, regs)
+
+    # Writes to the read-only and unused addresses change nothing.
     await tt.spi.write(REG_STREAM, 0xFFFFFFFF)
+    for addr in range(10, 16):
+        await tt.spi.write(addr, 0xFFFFFFFF)
     await tt.spi.write(REG_CTRL, 0)
     await check_all_regs(tt, regs)
 
@@ -165,6 +195,13 @@ async def spi_03_bursts(dut):
         assert got == exp, f"read burst from {start}: " \
             f"{[hex(g) for g in got]} != {[hex(e) for e in exp]}"
 
+    # A write burst from 8 writes jx, jy, ignores 10..15 and wraps to 0.
+    await tt.spi.write(REG_JX, 0x12345678, 0x9ABCDEF0, *range(6), 0x777)
+    regs.spi_write(REG_JX, 0x12345678)
+    regs.spi_write(REG_JY, 0x9ABCDEF0)
+    regs.spi_write(REG_CX, 0x777)
+    await check_all_regs(tt, regs)
+
     # One-transaction frame setup: burst 0..6 ending with ctrl = 1.
     f = SMALL
     await tt.spi.write(REG_CX, u32(f["cx"]), u32(f["cy"]), f["step"],
@@ -182,8 +219,9 @@ async def spi_04_framing_edge_cases(dut):
     await tt.start(spi_mode=True)
     regs = Regs()
 
-    # Command bits 6:3 are don't-care, for writes and reads.
-    for extra in (0x08, 0x40, 0x78):
+    # Command bits 6:4 are don't-care, for writes and reads (bit 3 is the
+    # high address bit).
+    for extra in (0x10, 0x40, 0x70):
         v = random.getrandbits(32)
         await tt.spi.write(REG_CX, v, cmd_extra=extra)
         regs.spi_write(REG_CX, v)
@@ -271,7 +309,8 @@ async def spi_06_gamepad_mode_ignores_writes(dut):
     tt = TT(dut)
     await tt.start(spi_mode=False)
     regs = Regs()
-    await tt.spi.write(REG_CX, 1, 2, 3, 4, 5, 6, 1)
+    await tt.spi.write(REG_CX, 1, 2, 3, 4, 5, 6, 1 | CTRL_JULIA)
+    await tt.spi.write(REG_JX, 0x100, 0x200)
     await check_all_regs(tt, regs, spi_mode=False)
     assert await tt.spi.stream(3) == [0xFFFF] * 3
 
@@ -362,8 +401,10 @@ async def spi_08_ctrl_start_stop_restart(dut):
 
     # Stop (ctrl 0) and every parameter write stop a running frame. The
     # pixel already running still finishes and is streamed; then nothing.
+    # A change of the Julia constant or the fractal ("julia": ctrl with
+    # bit 1 = 1, no start) drops the running pixel instead.
     for addr in (None, REG_CX, REG_CY, REG_STEP, REG_ITER, REG_WIDTH,
-                 REG_HEIGHT):
+                 REG_HEIGHT, REG_JX, REG_JY, "julia"):
         await setup_frame(tt, **f)
         await tt.spi.start_frame()
         got = await tt.spi.collect(2)
@@ -371,6 +412,8 @@ async def spi_08_ctrl_start_stop_restart(dut):
             mon.clear()
         if addr is None:
             await tt.spi.stop_frame()
+        elif addr == "julia":
+            await tt.spi.write(REG_CTRL, CTRL_JULIA)
         else:
             await tt.spi.write(addr, regs.read(addr))  # Same value.
         await wait_idle(tt)
@@ -384,6 +427,9 @@ async def spi_08_ctrl_start_stop_restart(dut):
             # Exactly the pixels started before the stop were streamed.
             assert len(mon.core_runs) <= 1
         dut._log.info("stop via %s after %d pixels", addr, len(got))
+        if addr == "julia":
+            await tt.spi.stop_frame()  # Back to Mandelbrot.
+            regs.spi_write(REG_CTRL, 0)
 
     # Restart while a pixel runs, with unread pixels in the FIFO and a
     # half-read (taken) pixel: the stream restarts at pixel 0.

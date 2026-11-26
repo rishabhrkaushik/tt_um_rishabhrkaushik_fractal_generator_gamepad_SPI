@@ -13,20 +13,26 @@ import cocotb
 from cocotb.triggers import ReadOnly
 
 from mandel_model import (PAD_BITS, PAD_ORDER, REG_CX, REG_CY, REG_ITER,
-                          REG_STEP, STEP_MAX, STEP_RESET, Regs, frame_points,
-                          pad_report, q4_28, render, u32)
+                          REG_JX, REG_STEP, STEP_MAX, STEP_RESET, Regs,
+                          frame_points, pad_report, q4_28, render, u32)
 from tt_drivers import RTL, CLK_NS, RtlMonitor, TT
 
 ALL = 0xFFF
 
 
 async def check_regs(tt, regs, busy=None):
+    """Registers 0..5, jx/jy and the status mode bits against the model."""
     got = await tt.spi.read(REG_CX, 7)
     exp = [regs.read(a) for a in range(6)]
     assert got[:6] == exp, "registers " + ", ".join(
         f"{a}: {g:#x}/{e:#x}" for a, (g, e) in enumerate(zip(got, exp))
         if g != e)
     assert (got[6] >> 1) & 1 == 0, "must be in gamepad mode"
+    assert (got[6] >> 2) & 1 == int(regs.julia), \
+        f"julia {(got[6] >> 2) & 1}, expected {int(regs.julia)}"
+    j = await tt.spi.read(REG_JX, 2)
+    assert j == [u32(regs.jx), u32(regs.jy)], \
+        f"jx/jy {[hex(v) for v in j]}, expected {regs.jx:#x}/{regs.jy:#x}"
     if busy is not None:
         assert got[6] & 1 == busy, f"busy {got[6] & 1}, expected {busy}"
 
@@ -271,10 +277,10 @@ async def pad_04_iterations(dut):
 
 @cocotb.test()
 async def pad_05_start_and_frame_control(dut):
-    """Start renders the view (read over the SPI stream); moves, zooms and
-    iteration presses stop it; Start restarts it; Start in the same report
-    as a move/zoom/iteration press renders the new view; Select, L and R
-    do nothing."""
+    """Start renders the view (read over the SPI stream); moves, zooms,
+    iteration and Select presses stop it; Start restarts it; Start in the
+    same report as a move/zoom/iteration/Select press renders the new view
+    (Mandelbrot or Julia); L and R do nothing."""
     tt = TT(dut)
     await tt.start(spi_mode=False)
     regs = Regs()
@@ -300,7 +306,7 @@ async def pad_05_start_and_frame_control(dut):
             r = expected_regs
             mon.check_frame(frame_points(r.cx, r.cy, r.step, r.width,
                                          r.height), r.width, r.height,
-                            r.max_iter, dut._log)
+                            r.max_iter, dut._log, julia=r.julia_c)
 
     # Start renders the current view.
     if mon:
@@ -309,15 +315,16 @@ async def pad_05_start_and_frame_control(dut):
     await report(tt, regs, 0, check=False)
     await render_check(regs)
 
-    # Select, L, R: no change, no frame.
-    for b in ("select", "l", "r"):
+    # L, R: no change, no frame.
+    for b in ("l", "r"):
         await report(tt, regs, pad_report(b))
         await report(tt, regs, 0, check=False)
         await check_regs(tt, regs, busy=0)
         assert await tt.spi.stream(2) == [0xFFFF] * 2
 
     # Every view-changing press stops a running frame.
-    for b in ("up", "down", "left", "right", "x", "b", "a", "y"):
+    for b in ("up", "down", "left", "right", "x", "b", "a", "y", "select",
+              "select"):
         await report(tt, regs, pad_report("start"), check=False)
         await report(tt, regs, 0, check=False)
         await tt.spi.collect(1)
@@ -334,7 +341,9 @@ async def pad_05_start_and_frame_control(dut):
     # Start with another press in the same report renders the new view.
     for combo in (("start", "right"), ("start", "up"), ("start", "x"),
                   ("start", "b"), ("start", "a"), ("start", "y"),
-                  ("start", "down", "left", "x")):
+                  ("start", "down", "left", "x"), ("start", "select"),
+                  ("start", "right", "b"), ("start", "select", "up"),
+                  ("start", "select", "left", "down")):
         if mon:
             mon.clear()
         await report(tt, regs, pad_report(*combo))
@@ -412,3 +421,116 @@ async def pad_07_press_cycle_timing(dut):
     await tt.cycles(800)
     assert mon.core_runs and all(r[3] == 31 for r in mon.core_runs)
     mon.stop()
+
+
+@cocotb.test()
+async def pad_08_julia_select(dut):
+    """Select toggles Julia mode (status bit 2). Entering it copies the
+    frame centre, after the moves of the same report, to jx/jy (Q4.24:
+    bits 3:0 dropped); leaving it keeps jx/jy and the view. Holding Select
+    acts once. Moves, zoom and iterations work in Julia mode, Start renders
+    the Julia set (pixels and, on RTL, timing; also with pixels whose z0 is
+    outside the escape box), and Select pressed during a Julia frame drops
+    the running pixel. RTL: the toggle and jx/jy change at edge c + 5, with
+    the cx move, for a latch rise in cycle c."""
+    tt = TT(dut)
+    await tt.start(spi_mode=False)
+    regs = Regs()
+    mon = RtlMonitor(tt) if RTL else None
+
+    # Centre with low bits set, so the Q4.28 -> Q4.24 drop shows.
+    await spi_set(tt, regs, REG_CX, u32(q4_28(-0.7453) | 0xF))
+    await spi_set(tt, regs, REG_CY, u32(q4_28(0.1127) | 0x5))
+    await check_regs(tt, regs)
+
+    # Enter (with a held repeat), leave, enter with a diagonal move.
+    await report(tt, regs, pad_report("select"))
+    assert regs.julia and regs.jx == regs.cx & ~0xF
+    await report(tt, regs, pad_report("select"))  # Held: no change.
+    await report(tt, regs, 0)
+    await report(tt, regs, pad_report("right", "up"))  # View moves, J stays.
+    await report(tt, regs, 0)
+    assert regs.jx != regs.cx & ~0xF
+    await report(tt, regs, pad_report("select"))  # Leave: J kept.
+    await report(tt, regs, 0)
+    assert not regs.julia
+    await report(tt, regs, pad_report("select", "left", "down"))
+    await report(tt, regs, 0)
+    assert regs.julia and (regs.jx, regs.jy) == (regs.cx & ~0xF,
+                                                 regs.cy & ~0xF)
+
+    # RTL: toggle timing (leave, then enter with a cx move).
+    if RTL:
+        top = dut.user_project
+        for buttons in (("select",), ("select", "right")):
+            seen = {}
+
+            def watch(name, sig):
+                async def run():
+                    await sig.value_change
+                    await ReadOnly()
+                    seen[name] = tt.cycle
+                return cocotb.start_soon(run())
+
+            sigs = {"julia": top.julia, "cx": top.cx_q4_28}
+            if regs.julia is False:
+                sigs["jx"] = top.jx
+            tasks = [watch(n, s) for n, s in sigs.items()]
+            c = await tt.pad.report(pad_report(*buttons))  # Latch cycle.
+            regs.press(set(buttons))  # After a release: all are presses.
+            await report(tt, regs, 0)
+            for t in tasks:
+                t.cancel()
+            rel = {k: v - c for k, v in seen.items()}
+            exp = {"julia": 5} if len(buttons) == 1 else \
+                {"julia": 5, "cx": 5, "jx": 5}
+            assert rel == exp, rel
+        assert regs.julia
+
+    # Render Julia frames: the reset-style view around 0 (many z0 outside
+    # the box: one-cycle pixels, FIFO stalls), then zoomed in with N = 64.
+    async def render_check(timing=True):
+        exp = regs.render()
+        if mon:
+            mon.clear()
+        await report(tt, regs, pad_report("start"), check=False)
+        await report(tt, regs, 0, check=False)
+        got = await tt.spi.collect(len(exp))
+        assert got == exp, f"frame {got} != {exp}"
+        for _ in range(50):
+            if not (await tt.spi.status())[0]:
+                break
+        if mon and timing:
+            mon.check_frame(frame_points(regs.cx, regs.cy, regs.step,
+                                         regs.width, regs.height),
+                            regs.width, regs.height, regs.max_iter,
+                            dut._log, julia=regs.julia_c)
+        return got
+
+    await spi_set(tt, regs, REG_CX, 0)
+    await spi_set(tt, regs, REG_CY, 0)
+    await spi_set(tt, regs, REG_STEP, q4_28(0.4))
+    await spi_set(tt, regs, 4, 13)  # width
+    await spi_set(tt, regs, 5, 7)   # height
+    got = await render_check()
+    assert 1 in got and 0 in got, f"want escaping and bounded: {got}"
+    for b in ("a", "a", "x", "x", "x"):  # N = 64, step 0.05
+        await report(tt, regs, pad_report(b))
+        await report(tt, regs, 0)
+    await render_check()
+
+    # Select during a Julia frame stops it and drops the running pixel:
+    # the stream is a prefix of the frame, then nothing.
+    exp = regs.render()
+    await report(tt, regs, pad_report("start"), check=False)
+    await report(tt, regs, 0, check=False)
+    got = await tt.spi.collect(2)
+    await report(tt, regs, pad_report("select"))
+    await report(tt, regs, 0)
+    await tt.cycles(4000)
+    got += [p for p in await tt.spi.stream(16) if p != 0xFFFF]
+    assert got == exp[:len(got)] and len(got) < len(exp), got
+    assert not regs.julia
+    await render_check()  # Mandelbrot again, same view.
+    if mon:
+        mon.stop()

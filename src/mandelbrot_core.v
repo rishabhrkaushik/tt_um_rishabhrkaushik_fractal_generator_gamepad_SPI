@@ -2,17 +2,25 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// Sequential escape calculation with one radix-4 (Booth) shift-add
-// multiplier: one iteration every W + 2 = 30 clock cycles.
+// Sequential escape calculation of z -> z^2 + c with one radix-4 (Booth)
+// shift-add multiplier: one iteration every W + 2 = 30 clock cycles.
+// The start value z0 and the constant c are separate inputs, so the same
+// core renders the Mandelbrot set (z0 = 0, c = pixel) and Julia sets
+// (z0 = pixel, c = fixed).
 // Coordinates are signed Q4.24 values (W = 28 bits: 4 integer bits including
 // the sign, F = W - 4 = 24 fraction bits).
 //
 // Protocol:
 //   - While busy is low, a high start on a rising edge begins a new point.
 //     start is ignored while busy is high.
-//   - cx/cy are not latched: they are read throughout the run and must stay
-//     stable from start until the cycle in which last is high (the last
-//     cycle that reads them). They may change from the cycle after.
+//   - zx0/zy0 (z0) are only read in the start cycle.
+//   - cx/cy (c) are not latched: they are read throughout the run and must
+//     stay stable from start until the cycle in which last is high (the
+//     last cycle that reads them). They may change from the cycle after.
+//   - If z0 is already outside the escape box (|zx0| > 2 or |zy0| > 2), the
+//     run is a single busy cycle (last in it) and reports escaped with
+//     iteration_count 1. This keeps the multiplier operands in range (see
+//     Ranges below); with z0 = 0 (Mandelbrot) it never happens.
 //   - max_iteration is the iteration count minus 1: 0 .. 1023 means
 //     N = 1 .. 1024 iterations. It is not latched either. If it changes
 //     during a point, the run ends after the first iteration whose number is
@@ -23,7 +31,8 @@
 //     point runs
 //       30 * (k - 1) + 15 cycles  if the new y of iteration k escapes,
 //       30 * k cycles             if only the new x of iteration k escapes,
-//       30 * N cycles             if it does not escape.
+//       30 * N cycles             if it does not escape,
+//       1 cycle                   if z0 is outside the box.
 //   - last is high in the final cycle of the run; done pulses high for one
 //     cycle after it, when iteration_count/escaped are final. They stay
 //     stable until the next start. iteration_count is the escape iteration
@@ -35,6 +44,8 @@ module mandelbrot_core #(
     input wire clk,
     input wire rst_n,
     input wire start,
+    input wire signed [W-1:0] zx0,
+    input wire signed [W-1:0] zy0,
     input wire signed [W-1:0] cx,
     input wire signed [W-1:0] cy,
     input wire [9:0] max_iteration,
@@ -49,11 +60,13 @@ module mandelbrot_core #(
   localparam V = W + 2;      // Rescaled result + c, before the escape test.
   // 2.0, the escape bound.
   localparam signed [V-1:0] TWO = {{(V - F - 2){1'b0}}, 1'b1, {(F + 1){1'b0}}};
+  localparam signed [W-1:0] TWO_W = TWO[W-1:0];
 
   // Per-point state.
   reg signed [W-1:0] x;
   reg signed [W-1:0] y;
   reg signed [W-1:0] y_new;  // New y, parked until the new x is ready.
+  reg z0_esc;                // z0 was outside the box: one-cycle run.
   // Iteration number being computed (1-based, 1 .. 1024). It stops counting
   // in the run's last cycle, so it is also the result.
   reg [10:0] step;
@@ -73,7 +86,8 @@ module mandelbrot_core #(
   // cycles; it ends at the first load cycle whose new value escapes.
   //
   // Ranges: before a point escapes, |x|, |y| <= 2.0 (2^(F+1)), because an
-  // iteration whose new x or y fails the escape test ends the point. So
+  // iteration whose new x or y fails the escape test ends the point, and a
+  // z0 outside the box never starts a multiplication (z0_esc). So
   // |2x|, |x +/- y| <= 4.0 fit the W-bit multiplicand and multiplier and the
   // products are <= 2^(2F+4). An escaping value (which may not fit W bits)
   // ends the run, so it is never used as an operand.
@@ -128,15 +142,18 @@ module mandelbrot_core #(
   // later. Check before narrowing: an escaped result can exceed Q4.F range.
   wire next_v_out = next_v > TWO || next_v < -TWO;
 
+  // The same test on z0, in the start cycle.
+  wire z0_out = zx0 > TWO_W || zx0 < -TWO_W || zy0 > TWO_W || zy0 < -TWO_W;
+
   // The product register needs no reset: the start cycle and every load
   // cycle load it before a step reads it.
-  //   start:           multiplier y = 0 (product 0 of iteration 1)
+  //   start:           multiplier y = zy0 (product 0 of iteration 1)
   //   load, sel = 0:   multiplier x - y (product 1)
   //   load, sel = 1:   multiplier new y (product 0 of the next iteration)
   always @(posedge clk) begin
     if (!busy || load) begin
       hi <= {W{1'b0}};
-      lo <= !busy ? {W{1'b0}} : sel ? y_new : xy;
+      lo <= !busy ? zy0 : sel ? y_new : xy;
       b_prev <= 1'b0;
     end else begin
       hi <= acc[W+1:2];
@@ -145,11 +162,12 @@ module mandelbrot_core #(
     end
   end
 
-  // The final cycle of the run: a load cycle whose new value (y for
-  // product 0, x for product 1) escapes, or the product 1 load cycle of
-  // iteration number step > max_iteration, i.e. step >= N.
-  assign last = busy && load &&
-                (next_v_out || (sel && step > {1'b0, max_iteration}));
+  // The final cycle of the run: the only cycle of a z0_esc run, a load
+  // cycle whose new value (y for product 0, x for product 1) escapes, or
+  // the product 1 load cycle of iteration number step > max_iteration,
+  // i.e. step >= N.
+  assign last = busy && (z0_esc || (load &&
+                (next_v_out || (sel && step > {1'b0, max_iteration}))));
 
   // Only busy and done are reset (the reset is applied last, so it overrides
   // just those two). Everything else is loaded by start, or written in the
@@ -160,20 +178,21 @@ module mandelbrot_core #(
 
     if (!busy) begin
       if (start) begin
-        x <= {W{1'b0}};
-        y <= {W{1'b0}};
+        x <= zx0;
+        y <= zy0;
+        z0_esc <= z0_out;
         step <= 11'd1;
         sel <= 1'b0;
         bcnt <= 4'd0;
         busy <= 1'b1;
       end
-    end else if (!load) begin
-      bcnt <= bcnt + 4'd1;
     end else if (last) begin
       // Escaped, or bounded after N iterations: step is the result.
       busy <= 1'b0;
       done <= 1'b1;
-      escaped <= next_v_out;
+      escaped <= z0_esc || next_v_out;
+    end else if (!load) begin
+      bcnt <= bcnt + 4'd1;
     end else begin
       bcnt <= 4'd0;
       sel <= !sel;

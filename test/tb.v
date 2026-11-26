@@ -29,6 +29,8 @@ module tb ();
 `ifndef GL_TEST
   // Exercise the same core with test-controlled coordinates without using pins.
   reg core_start;
+  reg signed [27:0] core_zx0 = 0;  // Q4.24 start value z0 (0: Mandelbrot)
+  reg signed [27:0] core_zy0 = 0;
   reg signed [27:0] core_cx;  // Q4.24
   reg signed [27:0] core_cy;
   reg [15:0] core_max_iteration;
@@ -42,6 +44,8 @@ module tb ();
       .clk(clk),
       .rst_n(rst_n),
       .start(core_start),
+      .zx0(core_zx0),
+      .zy0(core_zy0),
       .cx(core_cx),
       .cy(core_cy),
       .max_iteration(core_max_iteration),

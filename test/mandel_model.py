@@ -5,7 +5,9 @@ Everything here mirrors the RTL arithmetic (widths, wrap-around, rounding),
 so the tests can compare every pixel and register value exactly:
 
   core          mandelbrot_core.v: Q4.24 escape iteration, 30 cycles/iteration,
-                                   early exit at the first escaping value
+                                   early exit at the first escaping value;
+                                   Mandelbrot (z0 = 0, c = pixel) or Julia
+                                   (z0 = pixel, c = J)
   frame scan    tt_um_example.v:   pixel (col, row) coordinates, Q4.28 mod 16
   registers     tt_um_example.v:   SPI write clamps, gamepad press rules
   timing        tt_um_example.v:   cycle of every pixel start and frame end
@@ -37,8 +39,10 @@ STEP_MAX = 1 << 30
 
 # Register addresses (SPI register map).
 REG_CX, REG_CY, REG_STEP, REG_ITER, REG_WIDTH, REG_HEIGHT, REG_CTRL, \
-    REG_STREAM = range(8)
+    REG_STREAM, REG_JX, REG_JY = range(10)
 CTRL_START = 1  # ctrl write value that starts a frame (0 stops it).
+CTRL_JULIA = 2  # ctrl write bit 1: Julia mode (read back as status bit 2).
+J_MASK = MASK32 & ~0xF  # jx/jy keep only bits 31:4 (Q4.24).
 
 # Gamepad report bit of each button: 12 bits, first shifted = bit 11.
 PAD_BITS = {"b": 11, "y": 10, "select": 9, "start": 8, "up": 7, "down": 6,
@@ -90,18 +94,29 @@ def pixel_period(max_iter):
     return core_cycles(max_iter) + 1
 
 
+def z_out(v):
+    """Escape test on a core value: outside the box +/-2.0."""
+    return v > CORE_TWO or v < -CORE_TWO
+
+
 def run_cycles(count, escaped, y_out):
     """Busy cycles of a run that ended in iteration `count`: early exit in
     the cycle the escaping value is known (y: Y_CYCLES into the iteration,
-    x: at its end), otherwise after the full N = count iterations."""
+    x: at its end), otherwise after the full N = count iterations.
+    count 0 stands for a z0 outside the box (a one-cycle run)."""
+    if count == 0:
+        return 1
     if escaped and y_out:
         return ITER_CYCLES * (count - 1) + Y_CYCLES
     return ITER_CYCLES * count
 
 
-def core_run(cx, cy, max_iter):
+def core_run(cx, cy, max_iter, zx0=0, zy0=0):
     """(iteration_count, escaped, busy cycles) of the core for Q4.24
-    (28-bit) inputs.
+    (28-bit) inputs: c = (cx, cy), z0 = (zx0, zy0).
+
+    A z0 outside the box ends the run after one busy cycle, escaped with
+    iteration_count 1.
 
     Per iteration (both products of the old x, y; exact 28 x 28 Booth
     products, floor >> 24 into 30 bits, + c in 30 bits, escape when the
@@ -112,7 +127,9 @@ def core_run(cx, cy, max_iter):
     """
     W, F, V, TWO = CORE_W, CORE_F, CORE_V, CORE_TWO
     n = max_iter + 1
-    x = y = 0
+    if z_out(zx0) or z_out(zy0):
+        return 1, True, run_cycles(0, True, False)
+    x, y = zx0, zy0
     for k in range(1, n + 1):
         ny = sx(sx((sx(2 * x, W) * y) >> F, V) + cy, V)
         if ny > TWO or ny < -TWO:
@@ -124,9 +141,18 @@ def core_run(cx, cy, max_iter):
     return n, False, run_cycles(n, False, False)
 
 
-def core_point(cx, cy, max_iter):
+def core_point(cx, cy, max_iter, zx0=0, zy0=0):
     """(iteration_count, escaped) of the core for Q4.24 inputs."""
-    return core_run(cx, cy, max_iter)[:2]
+    return core_run(cx, cy, max_iter, zx0, zy0)[:2]
+
+
+def pixel_run(px, py, max_iter, julia=None):
+    """core_run of a pixel at Q4.24 (px, py). julia: None for the
+    Mandelbrot set, else the Q4.28 Julia constant (jx, jy)."""
+    if julia is None:
+        return core_run(px, py, max_iter)
+    jx, jy = julia
+    return core_run(core_input(jx), core_input(jy), max_iter, px, py)
 
 
 def core_input(v_q4_28):
@@ -134,9 +160,9 @@ def core_input(v_q4_28):
     return s32(v_q4_28) >> CORE_SHIFT
 
 
-def pixel_value(cx, cy, max_iter):
+def pixel_value(cx, cy, max_iter, julia=None):
     """Stream value of a pixel: escape iteration, 0 if it does not escape."""
-    count, escaped = core_point(cx, cy, max_iter)
+    count, escaped, _ = pixel_run(cx, cy, max_iter, julia)
     return count if escaped else 0
 
 
@@ -160,13 +186,15 @@ def frame_points(cx, cy, step, width, height):
     return pts
 
 
-def render(cx, cy, step, max_iter, width, height):
-    """Expected stream of a frame (list of pixel values, stream order)."""
-    return [pixel_value(px, py, max_iter)
+def render(cx, cy, step, max_iter, width, height, julia=None):
+    """Expected stream of a frame (list of pixel values, stream order).
+    julia: None (Mandelbrot) or the Q4.28 Julia constant (jx, jy)."""
+    return [pixel_value(px, py, max_iter, julia)
             for px, py in frame_points(cx, cy, step, width, height)]
 
 
-def render_np(cx, cy, step, max_iter, width, height, with_cycles=False):
+def render_np(cx, cy, step, max_iter, width, height, with_cycles=False,
+              julia=None):
     """Same as render(), vectorised with numpy; returns a (height, width)
     uint16 array, and with with_cycles also a (height, width) int64 array of
     each pixel's core busy cycles (run_cycles). Used for the full-size
@@ -189,9 +217,23 @@ def render_np(cx, cy, step, max_iter, width, height, with_cycles=False):
     out = np.zeros(ccx.size, dtype=np.uint16)
     cyc = np.full(ccx.size, core_cycles(max_iter), dtype=np.int64)
     idx = np.arange(ccx.size)
-    x = np.zeros_like(ccx)
-    y = np.zeros_like(ccx)
+    if julia is None:
+        x = np.zeros_like(ccx)
+        y = np.zeros_like(ccx)
+    else:
+        # z0 = pixel, c = J; a z0 outside the box: one cycle, count 1.
+        x, y = ccx, ccy
+        ccx = np.full_like(x, core_input(julia[0]))
+        ccy = np.full_like(y, core_input(julia[1]))
+        esc = (np.abs(x) > TWO) | (np.abs(y) > TWO)
+        out[esc] = 1
+        cyc[esc] = 1
+        keep = ~esc
+        idx, x, y, ccx, ccy = idx[keep], x[keep], y[keep], ccx[keep], \
+            ccy[keep]
     for k in range(1, max_iter + 2):
+        if idx.size == 0:
+            break
         ny = wrap(wrap((wrap(2 * x, W) * y) >> F, V) + ccy, V)
         nx = wrap(wrap((wrap(x + y, W) * wrap(x - y, W)) >> F, V) + ccx, V)
         y_out = np.abs(ny) > TWO
@@ -233,9 +275,9 @@ def first_start_edge(width, height):
     return height // 2 + width // 2 + 3
 
 
-def frame_busy(cx, cy, step, max_iter, width, height):
+def frame_busy(cx, cy, step, max_iter, width, height, julia=None):
     """Busy cycles of every pixel of a frame, stream order (small frames)."""
-    return [core_run(px, py, max_iter)[2]
+    return [pixel_run(px, py, max_iter, julia)[2]
             for px, py in frame_points(cx, cy, step, width, height)]
 
 
@@ -300,6 +342,14 @@ class Regs:
         self.max_iter = MAX_ITER_RESET
         self.width = WIDTH_RESET
         self.height = HEIGHT_RESET
+        self.julia = False
+        self.jx = 0  # Q4.28, bits 3:0 always 0.
+        self.jy = 0
+
+    @property
+    def julia_c(self):
+        """render()'s julia argument: None or (jx, jy)."""
+        return (self.jx, self.jy) if self.julia else None
 
     def copy(self):
         r = Regs()
@@ -320,8 +370,19 @@ class Regs:
             self.width = spi_size_value(v)
         elif addr == REG_HEIGHT:
             self.height = spi_size_value(v)
+        elif addr == REG_CTRL:
+            self.julia = bool(v & CTRL_JULIA)
+        elif addr == REG_JX:
+            self.jx = s32(v & J_MASK)
+        elif addr == REG_JY:
+            self.jy = s32(v & J_MASK)
 
     def read(self, addr):
+        """Register value (0..5, 8, 9)."""
+        if addr == REG_JX:
+            return u32(self.jx)
+        if addr == REG_JY:
+            return u32(self.jy)
         return u32([self.cx, self.cy, self.step, self.max_iter, self.width,
                     self.height][addr])
 
@@ -349,11 +410,17 @@ class Regs:
             self.max_iter = ((self.max_iter << 1) | 1) & 0x3FF
         elif y and not a and self.max_iter & 1:
             self.max_iter >>= 1
+        if "select" in pressed:
+            # Entering Julia mode: the (moved) centre becomes J.
+            if not self.julia:
+                self.jx = s32(self.cx & J_MASK)
+                self.jy = s32(self.cy & J_MASK)
+            self.julia = not self.julia
         return "start" in pressed
 
     def render(self):
         return render(self.cx, self.cy, self.step, self.max_iter, self.width,
-                      self.height)
+                      self.height, self.julia_c)
 
 
 def ascii_view(pixels, width, max_iter):

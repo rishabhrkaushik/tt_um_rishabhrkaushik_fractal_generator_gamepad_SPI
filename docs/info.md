@@ -24,7 +24,30 @@ would take `step` below 1 or above 2^30 does nothing. A doubles the number of
 escape iterations per pixel and Y halves it, from 16 after reset, within 1 to
 32768 (`max_iter` is a 16-bit register). A press is counted when a button changes from released to pressed, so
 holding a button acts only once. Opposite directions, X and B, or A and Y
-pressed in the same report cancel out, and other buttons are ignored.
+pressed in the same report cancel out, Select switches between the
+Mandelbrot set and a Julia set (below), and L and R are ignored.
+
+### Julia mode
+
+Both fractals iterate z -> z^2 + c and colour a pixel by the iteration in
+which z leaves the box |x| <= 2, |y| <= 2. For the Mandelbrot set (the mode
+after reset) z starts at 0 and c is the pixel. For a Julia set z starts at
+the pixel and c is the Julia constant J = jx + jy*i, the same for the whole
+frame.
+
+Select toggles between the two. Entering Julia mode copies the current frame
+centre (including a D-pad move in the same report) into J and leaves the view
+where it is. A Julia set looks like the Mandelbrot set around the point it
+was taken from, so the frame first shows that similarity; zoom out (B) to see
+the whole set. Leaving Julia mode keeps J and the view. Select stops a
+running frame like the other buttons, and Start in the same report renders
+the new mode. J is stored with the core's precision (signed Q4.24), so the
+low 4 bits of the centre are dropped.
+
+In Julia mode the core starts from the pixel, so a pixel outside the escape
+box escapes at once: it takes a single core cycle and is reported as
+iteration 1, the same as a point that escapes in the first iteration.
+Otherwise the iteration count and timing are as for the Mandelbrot set.
 
 All coordinate arithmetic is two's-complement Q4.28, so the plane wraps
 around at +/-8 (modulo 16): moving past +8 continues from -8, and a frame
@@ -94,11 +117,12 @@ the register hand-over to the system clock only needs `clk` > SCK / 2
 and multiplexer can run is a separate limit.
 
 CS_N must stay low for a whole transaction. A transaction starts with a
-command byte: bit 7 is 1 for a read and 0 for a write, bits 2:0 are the
-register address and bits 6:3 should be 0. A write follows with 4 data bytes
+command byte: bit 7 is 1 for a read and 0 for a write, bits 3:0 are the
+register address and bits 6:4 should be 0. A write follows with 4 data bytes
 per register; a read follows with one dummy byte and then 4 data bytes per
 register. Values are 32 bits, MSB first, and a transaction may continue with
-the next address after each 4 bytes (burst). MISO sends 0 during the command
+the next address after each 4 bytes (burst; after 15 it wraps to 0, and
+a stream read stays at 7). MISO sends 0 during the command
 and dummy bytes and during writes.
 
 | Address | Register | Description |
@@ -109,14 +133,20 @@ and dummy bytes and during writes.
 | 3 | `max_iter` | Escape iterations, bits 15:0 (16 after reset). Writing 0 stores 1 and 0xFFFF stores 0xFFFE |
 | 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset). Writing 0 stores 1 |
 | 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset). Writing 0 stores 1 |
-| 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it. Read: bit 0 busy, bit 1 SPI mode, bits 11:8 pixels waiting in the stream FIFO (0 to 4) |
+| 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it; bit 1 selects the fractal, 0 Mandelbrot, 1 Julia (every `ctrl` write sets it). Read: bit 0 busy, bit 1 SPI mode, bit 2 Julia, bits 10:8 pixels waiting in the stream FIFO (0 to 4) |
 | 7 | `stream` | Read only: pixel stream |
+| 8 | `jx` | Julia constant, real part, signed Q4.28 (0 after reset). Bits 3:0 are not stored and read as 0 |
+| 9 | `jy` | Julia constant, imaginary part, likewise |
+| 10-15 | | Reserved: read as `ctrl`, writes are ignored |
 
-Writing any of registers 0 to 5 stops a running frame, as the gamepad
-buttons do; write `ctrl` = 1 to render with the new values. Writes only act
-in SPI mode. A start clears
+Writing any of registers 0 to 5, 8 or 9 stops a running frame, as the
+gamepad buttons do; write `ctrl` = 1 (Mandelbrot) or 3 (Julia) to render
+with the new values. Writes only act in SPI mode. A start clears
 the stream, and a pixel that was still running from an earlier frame is
 dropped, so the stream after a start begins with the new frame's first pixel.
+A pixel that is running when `jx`, `jy` or the fractal changes is dropped
+too, because it would have used two different values of c; after any other
+stop the running pixel still finishes and is streamed.
 
 Reading address 7 (command `0x87`, then the dummy byte) returns two bytes
 per pixel (16 bits, MSB first), in scan order, for as long as CS_N stays low.
@@ -143,7 +173,9 @@ Start: the first pixel, at (-2.0, -1.2), is ready about 467 clock cycles
 later, and then a new pixel every 65 cycles while the master keeps reading
 the stream. Move the centre with the D-pad, zoom with X (in) and B (out),
 change the iterations with A (double) and Y (halve), and press Start again
-to render the new view.
+to render the new view. Press Select (and Start) to render the Julia set of
+the current centre, zoom out with B to see all of it, and press Select again
+to return to the Mandelbrot set.
 
 ### SPI mode (`ui_in[7]` = 1)
 
@@ -181,6 +213,10 @@ write(6, 1)
 pixels = []
 while len(pixels) < 320 * 240:
     pixels += read_stream(128)
+
+# The Julia set of c = -0.8 + 0.156i in the same view.
+write(8, q4_28(-0.8), q4_28(0.156))
+write(6, 3)                             # Start, Julia.
 ```
 
 ## External hardware

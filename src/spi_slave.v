@@ -14,8 +14,8 @@
 // transaction; raising it ends the transaction and resets the byte framing.
 //
 // Transaction (bytes):
-//   byte 0       command: bit 7 = 1 read, 0 write; bits 2:0 = address;
-//                bits 6:3 should be 0.
+//   byte 0       command: bit 7 = 1 read, 0 write; bits 3:0 = address;
+//                bits 6:4 should be 0.
 //   write        4 data bytes per register, MSB first. A burst continues at
 //                the next address after each 4 bytes.
 //   read         1 dummy byte, then 4 data bytes per register, MSB first,
@@ -45,7 +45,7 @@ module spi_slave (
 
     output reg         req_toggle, // Changes once per request.
     output reg         req_write,  // 1: write wr_data to req_addr.
-    output reg  [2:0]  req_addr,   // Register to write, or to load into rd_data.
+    output reg  [3:0]  req_addr,   // Register to write, or to load into rd_data.
     output reg         req_take,   // Stream: the pixel in rd_data was loaded
                                    // (both bytes) to be sent; fetch the next.
     output reg         req_pop,    // Stream: the previous stream pixel has
@@ -53,7 +53,7 @@ module spi_slave (
     output reg  [31:0] wr_data,
     input  wire [31:0] rd_data     // Stream reads use bits 31:16.
 );
-  localparam [2:0] ADDR_STREAM = 3'd7;
+  localparam [3:0] ADDR_STREAM = 4'd7;
 
   // Byte framing restarts whenever CS_N is high.
   wire frame_rst = cs_n | ~rst_n;
@@ -63,7 +63,7 @@ module spi_slave (
   reg [7:0] tx;        // Byte being sent; bit 7 goes out next.
   reg       in_cmd;    // The current byte is the command.
   reg       is_read;
-  reg [2:0] addr;      // Register being transferred.
+  reg [3:0] addr;      // Register being transferred.
   reg [1:0] byte_idx;  // Byte of that register or stream pixel (0 = MSB).
   reg       sending_stream;  // A stream pixel has been loaded completely in
                              // this transaction.
@@ -72,7 +72,7 @@ module spi_slave (
   wire [7:0] rx_byte  = {rx, mosi};  // Complete byte on its 8th rising edge.
   wire       byte_end = &bit_cnt;
   wire       stream   = addr == ADDR_STREAM;
-  wire [2:0] addr_inc = stream ? addr : addr + 3'd1;
+  wire [3:0] addr_inc = stream ? addr : addr + 4'd1;
   wire       reg_done = byte_idx == 2'd3;  // Last byte of a register.
 
   reg [7:0] rd_byte;
@@ -95,7 +95,7 @@ module spi_slave (
       tx       <= 8'd0;
       in_cmd   <= 1'b1;
       is_read  <= 1'b0;
-      addr     <= 3'd0;
+      addr     <= 4'd0;
       byte_idx <= 2'd0;
       sending_stream <= 1'b0;
     end else begin
@@ -105,7 +105,7 @@ module spi_slave (
         in_cmd <= 1'b0;
         if (in_cmd) begin
           is_read <= rx_byte[7];
-          addr <= rx_byte[2:0];
+          addr <= rx_byte[3:0];
           // tx shifts in zeros, so a read sends a 0 dummy byte next.
         end else if (is_read) begin
           // The byte loaded here goes out during the next byte. rd_data was
@@ -133,7 +133,7 @@ module spi_slave (
     if (!rst_n) begin
       req_toggle <= 1'b0;
       req_write  <= 1'b0;
-      req_addr   <= 3'd0;
+      req_addr   <= 4'd0;
       req_take   <= 1'b0;
       req_pop    <= 1'b0;
     end else if (byte_end) begin
@@ -142,7 +142,7 @@ module spi_slave (
           // Read: fetch the first register, or peek at the stream head.
           req_toggle <= ~req_toggle;
           req_write  <= 1'b0;
-          req_addr   <= rx_byte[2:0];
+          req_addr   <= rx_byte[3:0];
           req_take   <= 1'b0;
           req_pop    <= 1'b0;
         end
