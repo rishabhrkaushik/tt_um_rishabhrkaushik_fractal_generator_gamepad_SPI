@@ -93,10 +93,10 @@ module tt_um_example (
   //   2 step      signed Q4.28 distance between pixels; writes are clamped
   //               to 1 .. 2^30 (zero and negative values store 1), the
   //               range the gamepad keeps it in
-  //   3 max_iter  escape iterations, bits 15:0; writes of 0 store 1 and
-  //               0xFFFF store 0xFFFE (so 0xFFFF never appears as a pixel)
-  //   4 width     bits 9:0; writes of 0 store 1
-  //   5 height    bits 8:0; writes of 0 store 1
+  //   3 max_iter  escape iterations minus 1, bits 9:0: 0 .. 1023 means
+  //               1 .. 1024 iterations (every value is valid)
+  //   4 width     bits 10:0; writes of 0 store 1
+  //   5 height    bits 10:0; writes of 0 store 1
   //   6 ctrl      write bit 0: 1 starts a frame (clears the stream), 0 stops
   //               it. Read: bit 0 busy (frame or its last pixel still
   //               running), bit 1 SPI mode, bits 11:8 pixels in the stream
@@ -144,9 +144,6 @@ module tt_um_example (
   wire wr_hght  = spi_wr && spi_req_addr == 3'd5;
   wire wr_ctrl  = spi_wr && spi_req_addr == 3'd6;
   wire spi_param_wr = spi_wr && spi_req_addr <= 3'd5;
-  wire [15:0] wr_iter_value = spi_wr_data[15:0] == 16'd0     ? 16'd1     :
-                              spi_wr_data[15:0] == 16'hffff ? 16'hfffe :
-                              spi_wr_data[15:0];
   // A step of 0 would render every pixel at the centre and a negative one a
   // mirrored frame, so writes saturate to the gamepad's 1 .. 2^30 instead.
   wire wr_step_low  = spi_wr_data[31] || spi_wr_data[30:0] == 31'd0;
@@ -155,15 +152,17 @@ module tt_um_example (
                                      wr_step_high ? 32'sh40000000 :
                                      spi_wr_data;
   // A size of 0 would make the "last column/row" compare against -1 and
-  // scan 1024 columns or 512 rows, so writes of 0 store 1.
-  wire [9:0] wr_width_value = spi_wr_data[9:0] == 10'd0 ? 10'd1 :
-                              spi_wr_data[9:0];
-  wire [8:0] wr_hght_value  = spi_wr_data[8:0] == 9'd0 ? 9'd1 :
-                              spi_wr_data[8:0];
+  // scan 2048 columns or rows, so writes of 0 store 1.
+  wire [10:0] wr_width_value = spi_wr_data[10:0] == 11'd0 ? 11'd1 :
+                               spi_wr_data[10:0];
+  wire [10:0] wr_hght_value  = spi_wr_data[10:0] == 11'd0 ? 11'd1 :
+                               spi_wr_data[10:0];
 
-  // Coordinate increment, signed Q4.28, round(0.005 * 2^28) after reset. It
-  // is both the distance cx/cy move per D-pad press and the distance between
-  // pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
+  // Coordinate increment, signed Q4.28, 327 * 2^12 = 0x147000 (0.0049896)
+  // after reset: 0.005 rounded down to a multiple of 2^12, so the 800 x 480
+  // frame lies within +/-2, +/-1.2 and 12 halvings are exact (327 = 4096x
+  // zoom), and doubling back returns exactly to the reset value. It is both
+  // the distance cx/cy move per D-pad press and the distance between pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
   // time. It stays within 1 .. 2^30 so it never reaches zero or turns
   // negative; a press that would leave that range does nothing, and SPI
   // writes are clamped to it. X and B in the same report cancel out.
@@ -175,22 +174,24 @@ module tt_um_example (
                                  step_halve  ? step >>> 1 :
                                  step_double ? step <<< 1 : step;
 
-  // Escape iterations per pixel, 16 after reset. A doubles it and Y halves it,
-  // one press at a time, within 1 .. 32768 (always a power of two, unless SPI
+  // Escape iterations per pixel minus 1: max_iter = N - 1 for N = 1 .. 1024
+  // iterations, 16 (max_iter 15) after reset. A doubles N and Y halves it,
+  // one press at a time, within 1 .. 1024 (always a power of two, unless SPI
   // set another value); a press that would leave that range, or halve an odd
-  // value, does nothing. A and Y in the same report cancel out. The core
-  // reads it when it starts a pixel.
-  reg [15:0] max_iter;
-  wire iter_double = a_pressed && !y_pressed && !max_iter[15];
-  wire iter_halve  = y_pressed && !a_pressed && !max_iter[0];
+  // N, does nothing. In the N - 1 encoding doubling is (m << 1) | 1, and
+  // halving is m >> 1, allowed when m is odd (N even). A and Y in the same
+  // report cancel out. The core reads it throughout a pixel.
+  reg [9:0] max_iter;
+  wire iter_double = a_pressed && !y_pressed && !max_iter[9];
+  wire iter_halve  = y_pressed && !a_pressed && max_iter[0];
   wire iter_change = iter_double || iter_halve;
-  wire [15:0] max_iter_next = wr_iter     ? wr_iter_value :
-                              iter_double ? max_iter << 1 :
-                              iter_halve  ? max_iter >> 1 : max_iter;
+  wire [9:0] max_iter_next = wr_iter     ? spi_wr_data[9:0] :
+                             iter_double ? {max_iter[8:0], 1'b1} :
+                             iter_halve  ? max_iter >> 1 : max_iter;
 
-  // Frame size in pixels, 1 .. 1023 x 1 .. 511 (SPI writes of 0 store 1).
-  reg [9:0] width;
-  reg [8:0] height;
+  // Frame size in pixels, 1 .. 2047 x 1 .. 2047 (SPI writes of 0 store 1).
+  reg [10:0] width;
+  reg [10:0] height;
 
   // Centre of the frame, signed Q4.28. Both start at 0 + 0i. Up/down move cy
   // and right/left move cx by one step (one pixel) per press. Opposite presses
@@ -233,8 +234,8 @@ module tt_um_example (
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
   // cycles). Before the first row py is first moved down by height/2 steps in
   // the same way (height/2 + 1 more cycles; the adder is shared, so px and py
-  // take turns). Each pixel then takes one core run (4 * max_iter + 1 cycles,
-  // 65 after reset).
+  // take turns). Each pixel then takes one core run (4 * N + 1 cycles for N =
+  // max_iter + 1 iterations, 65 after reset).
   //
   // The core does not latch its inputs: it reads px/py (and max_iter) for the
   // whole run. So px/py only move on to the next pixel in the core's last
@@ -245,16 +246,16 @@ module tt_um_example (
   localparam [1:0] ROW_SETUP = 2'd1;
   localparam [1:0] RENDER    = 2'd2;
   reg [1:0] state;
-  reg [9:0] x_cnt;    // ROW_SETUP: steps taken so far. RENDER: column of px.
-  reg [8:0] y_cnt;    // Row of py.
+  reg [10:0] x_cnt;   // ROW_SETUP: steps taken so far. RENDER: column of px.
+  reg [10:0] y_cnt;   // Row of py.
   reg setup_y;        // ROW_SETUP is moving py (first row), not yet px.
   reg signed [31:0] px_q4_28;  // Coordinates of the next pixel to start.
   reg signed [31:0] py_q4_28;
 
-  wire setup_done = x_cnt >= (setup_y ? {2'b0, height[8:1]} :
-                                         {1'b0, width[9:1]});
-  wire row_last   = x_cnt == width - 10'd1;
-  wire frame_last = y_cnt == height - 9'd1;
+  wire setup_done = x_cnt >= (setup_y ? {1'b0, height[10:1]} :
+                                         {1'b0, width[10:1]});
+  wire row_last   = x_cnt == width - 11'd1;
+  wire frame_last = y_cnt == height - 11'd1;
 
   // Shared adder: add_sum = add_a +/- step. One user per cycle, in priority
   // order: a cy move, a cx move (a cycle after the cy move of the same
@@ -323,8 +324,8 @@ module tt_um_example (
       // earlier): render the new centre.
       px_q4_28 <= cx_next;
       py_q4_28 <= cy_next;
-      x_cnt <= 10'd0;
-      y_cnt <= 9'd0;
+      x_cnt <= 11'd0;
+      y_cnt <= 11'd0;
       setup_y <= 1'b1;
       state <= ROW_SETUP;
     end else if (frame_stop) begin
@@ -333,11 +334,11 @@ module tt_um_example (
       case (state)
         ROW_SETUP: begin
           if (setup_done) begin
-            x_cnt <= 10'd0;
+            x_cnt <= 11'd0;
             if (setup_y) setup_y <= 1'b0;
             else state <= RENDER;
           end else begin
-            x_cnt <= x_cnt + 10'd1;
+            x_cnt <= x_cnt + 11'd1;
             if (setup_y) py_q4_28 <= add_sum;
             else px_q4_28 <= add_sum;
           end
@@ -345,11 +346,11 @@ module tt_um_example (
         RENDER: begin
           if (pixel_last) begin  // The core has read px/py for the last time.
             if (!row_last) begin
-              x_cnt <= x_cnt + 10'd1;
+              x_cnt <= x_cnt + 11'd1;
               px_q4_28 <= add_sum;
             end else if (!frame_last) begin
-              x_cnt <= 10'd0;
-              y_cnt <= y_cnt + 9'd1;
+              x_cnt <= 11'd0;
+              y_cnt <= y_cnt + 11'd1;
               px_q4_28 <= cx_q4_28;
               py_q4_28 <= add_sum;
               state <= ROW_SETUP;
@@ -363,10 +364,10 @@ module tt_um_example (
     end
 
     if (!rst_n) begin
-      step <= 32'sd1342177;
-      width <= 10'd800;
-      height <= 9'd480;
-      max_iter <= 16'd16;
+      step <= 32'sh00147000;
+      width <= 11'd800;
+      height <= 11'd480;
+      max_iter <= 10'd15;  // 16 iterations.
       mode_sync <= 2'b0;
       req_sync <= 3'b0;
       pad_prev <= 9'b0;
@@ -385,7 +386,7 @@ module tt_um_example (
   // (rounding toward minus infinity).
   wire signed [15:0] px = px_q4_28[31:16];
   wire signed [15:0] py = py_q4_28[31:16];
-  wire [15:0] iteration_count;
+  wire [10:0] iteration_count;
   wire escaped;
 
   mandelbrot_core core (
@@ -403,14 +404,16 @@ module tt_um_example (
   );
 
   // Points that do not escape are black, regardless of their iteration count.
-  wire [15:0] pixel = escaped ? iteration_count : 16'd0;
+  // Escaped points are their escape iteration, 1 .. 1024 (11 bits).
+  wire [10:0] pixel = escaped ? iteration_count : 11'd0;
 
   // Stream FIFO, the only pixel output (both modes). A frame start clears
   // it, and the result of a pixel that was still running when the frame
   // (re)started is dropped, so a stream read after a start returns that
-  // frame's pixels from the first one.
+  // frame's pixels from the first one. Entries hold the 11-bit pixel; the
+  // stream sends it zero-extended to 16 bits, so it never reads as 0xFFFF.
   localparam [2:0] FIFO_DEPTH = 3'd4;
-  reg [15:0] fifo_mem [0:3];
+  reg [10:0] fifo_mem [0:3];
   reg [1:0] fifo_rd;
   reg [1:0] fifo_wr;
   reg [2:0] fifo_count;
@@ -451,9 +454,9 @@ module tt_um_example (
       3'd0:    reg_rd = cx_q4_28;
       3'd1:    reg_rd = cy_q4_28;
       3'd2:    reg_rd = step;
-      3'd3:    reg_rd = {16'd0, max_iter};
-      3'd4:    reg_rd = {22'd0, width};
-      3'd5:    reg_rd = {23'd0, height};
+      3'd3:    reg_rd = {22'd0, max_iter};
+      3'd4:    reg_rd = {21'd0, width};
+      3'd5:    reg_rd = {21'd0, height};
       default: reg_rd = status;  // 3'd7 (stream) is handled separately.
     endcase
   end
@@ -470,7 +473,8 @@ module tt_um_example (
 
     if (stream_req) begin
       if (!stream_pop)
-        spi_rd_data <= {head_avail ? fifo_mem[head_ptr] : 16'hffff, 16'd0};
+        spi_rd_data <= {head_avail ? {5'd0, fifo_mem[head_ptr]} : 16'hffff,
+                        16'd0};
     end else if (spi_rd) begin
       spi_rd_data <= reg_rd;
     end

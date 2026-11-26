@@ -12,34 +12,34 @@
 //   - cx/cy are not latched: they are read throughout the run and must stay
 //     stable from start until the cycle in which last is high (the last
 //     cycle that reads them). They may change from the cycle after.
-//   - max_iteration is not latched either. With a stable input the core runs
-//     exactly 4 * max_iteration cycles (it does not stop early; after
-//     escaping, the remaining iterations are ignored). If it changes during
-//     a point, the run ends after the first iteration that is
-//     >= max_iteration, so it never runs past the limit.
+//   - max_iteration is the iteration count minus 1: 0 .. 1023 means
+//     N = 1 .. 1024 iterations. It is not latched either. With a stable
+//     input the core runs exactly 4 * N cycles (it does not stop early;
+//     after escaping, the remaining iterations are ignored). If it changes
+//     during a point, the run ends after the first iteration whose number is
+//     > max_iteration, so it never runs past the new limit.
 //   - last is high in the final cycle of the run; done pulses high for one
 //     cycle after it, when iteration_count/escaped are final. They stay
-//     stable until the next start. For a point that does not escape,
-//     iteration_count is max_iteration at the start.
-//   - max_iteration must be 1..65535 (iteration_count and the step counter
-//     are 16 bits wide).
+//     stable until the next start. iteration_count is the escape iteration
+//     (1 .. 1024); for a point that does not escape it is the number of
+//     iterations run (N).
 module mandelbrot_core (
     input wire clk,
     input wire rst_n,
     input wire start,
     input wire signed [15:0] cx,
     input wire signed [15:0] cy,
-    input wire [15:0] max_iteration,
+    input wire [9:0] max_iteration,
     output reg busy,
     output wire last,
     output reg done,
-    output reg [15:0] iteration_count,
+    output reg [10:0] iteration_count,
     output reg escaped
 );
   // Per-point state.
   reg signed [15:0] x;
   reg signed [15:0] y;
-  reg [15:0] step;  // Iteration number being computed (1-based).
+  reg [10:0] step;  // Iteration number being computed (1-based, 1 .. 1024).
   reg [1:0] phase;
   reg [28:0] acc;    // Holds a square, or the new y between phases 1 and 2.
   reg y_next_out;    // New y fails the escape test.
@@ -115,12 +115,14 @@ module mandelbrot_core (
     if (phase == 2'd1) acc[15:0] <= next_v[15:0];
   end
 
-  // The last iteration's phase 3, the final cycle of the run.
-  assign last = busy && phase == 2'd3 && step >= max_iteration;
+  // The last iteration's phase 3, the final cycle of the run: iteration
+  // number step > max_iteration, i.e. step >= N.
+  assign last = busy && phase == 2'd3 && step > {1'b0, max_iteration};
 
   // Only busy and done are reset (the reset is applied last, so it overrides
-  // just those two). Everything else is loaded by start before it is read:
-  // iteration_count and escaped are only used once done has pulsed.
+  // just those two). Everything else is loaded by start, or written in the
+  // first iteration, before it is read: iteration_count and escaped are only
+  // used once done has pulsed.
   always @(posedge clk) begin
     done <= 1'b0;
 
@@ -128,11 +130,9 @@ module mandelbrot_core (
       if (start) begin
         x <= 16'sd0;
         y <= 16'sd0;
-        step <= 16'd1;
+        step <= 11'd1;
         phase <= 2'd0;
         busy <= 1'b1;
-        // A point that stays bounded has reached the maximum iteration count.
-        iteration_count <= max_iteration;
         escaped <= 1'b0;
       end
     end else begin
@@ -143,16 +143,18 @@ module mandelbrot_core (
         2'd2: y <= acc[15:0];
         2'd3: begin
           x <= next_v[15:0];
-          if (!escaped && (y_next_out || next_v_out)) begin
+          // iteration_count follows step until the point escapes, so it
+          // ends at the escape iteration, or at N for a bounded point.
+          if (!escaped) begin
             iteration_count <= step;
-            escaped <= 1'b1;
+            if (y_next_out || next_v_out) escaped <= 1'b1;
           end
 
           if (last) begin
             busy <= 1'b0;
             done <= 1'b1;
           end else begin
-            step <= step + 16'd1;
+            step <= step + 11'd1;
           end
         end
         default: ;
