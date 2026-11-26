@@ -2,8 +2,8 @@
 `default_nettype none
 `timescale 1ns / 1ps
 
-// Sequential escape calculation: one iteration every four clock cycles, using
-// a single shared squarer (no multiplier).
+// Sequential escape calculation with one radix-2 shift-add multiplier: one
+// iteration every 34 clock cycles.
 // Coordinates are signed Q4.12 values.
 //
 // Protocol:
@@ -14,7 +14,7 @@
 //     cycle that reads them). They may change from the cycle after.
 //   - max_iteration is the iteration count minus 1: 0 .. 1023 means
 //     N = 1 .. 1024 iterations. It is not latched either. With a stable
-//     input the core runs exactly 4 * N cycles (it does not stop early;
+//     input the core runs exactly 34 * N cycles (it does not stop early;
 //     after escaping, the remaining iterations are ignored). If it changes
 //     during a point, the run ends after the first iteration whose number is
 //     > max_iteration, so it never runs past the new limit.
@@ -39,66 +39,56 @@ module mandelbrot_core (
   // Per-point state.
   reg signed [15:0] x;
   reg signed [15:0] y;
+  reg signed [15:0] y_new;  // New y, parked until the new x is ready.
+  reg y_next_out;           // New y fails the escape test.
   reg [10:0] step;  // Iteration number being computed (1-based, 1 .. 1024).
-  reg [1:0] phase;
-  reg [28:0] acc;    // Holds a square, or the new y between phases 1 and 2.
-  reg y_next_out;    // New y fails the escape test.
 
-  // Each iteration squares four values with one squarer:
-  //   phase 0: acc = (x + y)^2
-  //   phase 1: (x + y)^2 - (x - y)^2 = 4xy -> new y = 4xy / 2^13 + cy.
-  //            The new y is parked in acc.
-  //   phase 2: acc = y^2; y takes the new y (y^2 still sees the old y).
-  //   phase 3: x^2 - y^2                    -> new x = (x^2 - y^2) / 2^12 + cx.
-  // All squares are exact (no truncation), so the results are bit-identical
-  // to the multiplier form (x + y) * (x - y) and (2x) * y with the same
-  // rounding toward minus infinity.
+  // Each iteration is two signed 16 x 16 multiplications, both of the old
+  // x and y:
+  //   product 0 (sel = 0): (2x) * y        -> new y = 2xy / 2^12 + cy
+  //   product 1 (sel = 1): (x + y) * (x - y) -> new x = (x^2 - y^2) / 2^12 + cx
+  // Both are exact and rounded toward minus infinity, so the results are
+  // bit-identical to the squarer form (x + y)^2 - (x - y)^2 = 4xy.
+  //
+  // Each product takes 17 cycles: bcnt = 0 .. 15 adds multiplier bit bcnt
+  // (bit 15, the sign bit, is subtracted), and bcnt = 16 uses the finished
+  // product and loads the multiplier of the next product. The start cycle
+  // loads the first one, so a point is 34 * N busy cycles.
   //
   // Ranges: before a point escapes, |x|, |y| <= 2.0 (8192), because an
   // iteration whose new x or y fails the escape test ends the point. So
-  // |x +/- y| <= 16384 (15-bit magnitude), squares are <= 2^28 (29 bits) and
-  // their differences fit in 30 signed bits. After escaping, x and y may
-  // overflow, but those iterations no longer affect the result.
+  // |2x|, |x +/- y| <= 16384 fit the 16-bit multiplicand and multiplier and
+  // the products are <= 2^28. After escaping, x and y may overflow, but
+  // those iterations no longer affect the result.
+  reg sel;
+  reg [4:0] bcnt;
+  wire load = bcnt[4];  // bcnt == 16.
 
-  // Squarer operand: x + y, x - y, y or x, from one adder.
+  // Product register, shifted right one bit per step: hi accumulates the
+  // multiplicand, lo starts with the multiplier and fills with product bits.
+  // After 16 steps {hi, lo} is the 32-bit product.
+  reg signed [15:0] hi;
+  reg [15:0] lo;
+
+  // One adder makes x + y (multiplicand of product 1, while it runs) and
+  // x - y (its multiplier, loaded at the end of product 0).
   //   x - y = x + ~y + 1. The carry-in rides on an extra LSB.
-  wire signed [15:0] sq_a = (phase == 2'd2) ? 16'sd0 : x;
-  wire signed [15:0] sq_b = (phase == 2'd3) ? 16'sd0 :
-                            (phase == 2'd1) ? ~y : y;
-  wire sq_cin = (phase == 2'd1);
-  wire [16:0] sq_sum = {sq_a, 1'b1} + {sq_b, sq_cin};
-  wire signed [15:0] sq_in = sq_sum[16:1];
-  wire [15:0] sq_abs = sq_in[15] ? 16'd0 - sq_in : sq_in;
-  wire [14:0] m = sq_abs[14:0];
+  wire [16:0] xy_sum = {x, 1'b1} + {y ^ {16{load}}, load};
+  wire signed [15:0] xy = xy_sum[16:1];
 
-  // Squarer: m^2 = sum_i m[i] * 4^i + sum_{i<j} m[i] * m[j] * 2^(i+j+1).
-  // Folding the symmetric partial products leaves one row per bit:
-  //   row i = m[i] * ({m >> (i + 1), 2'b01} << 2i)
-  // which is about half the partial products of a 15x15 multiplier.
-  reg [28:0] sq;
-  reg [28:0] sq_row;
-  integer i;
-  always @* begin
-    sq = 29'd0;
-    for (i = 0; i < 15; i = i + 1) begin
-      sq_row = {12'd0, m >> (i + 1), 2'b01} & {29{m[i]}};
-      sq = sq + (sq_row << (2 * i));
-    end
-  end
+  wire signed [15:0] mcand = sel ? xy : {x[14:0], 1'b0};
 
-  // One subtractor: e = acc - sq - 1 + cin.
-  //   phase 1 (cin = 1): e = acc - sq            = 4xy
-  //   phase 3 (cin = 0): e = acc - sq - 1, and ~e = sq - acc = x^2 - y^2
-  // Inverting the result avoids swapping the operands.
-  wire diff_cin = (phase == 2'd1);
-  wire [30:0] diff_sum = {1'b0, acc, 1'b1} + {1'b1, ~sq, diff_cin};
-  wire [29:0] e = diff_sum[30:1];
+  // Shift-add step: hi +/- multiplicand when the multiplier bit is set.
+  // Both are sign-extended to 17 bits, so the sum never overflows.
+  wire sub = bcnt[3:0] == 4'd15;
+  wire [16:0] addend = {mcand[15], mcand} & {17{lo[0]}};
+  wire [16:0] acc = {hi[15], hi} + (addend ^ {17{sub}}) + {16'd0, sub};
 
-  // Rescale (floor division) and add c. Only meaningful in phases 1 and 3.
-  // 18 bits hold any pre-escape result: |4xy / 2^13| <= 32768 and
+  // Rescale (floor division by 2^12) and add c. Only meaningful at load.
+  // 18 bits hold any pre-escape result: |2xy / 2^12| <= 32768 and
   // |(x^2 - y^2) / 2^12| <= 16384, plus |c| <= 32768.
-  wire signed [17:0] scaled = phase[1] ? ~e[29:12] : {e[29], e[29:13]};
-  wire signed [15:0] c_sel = phase[1] ? cx : cy;
+  wire signed [17:0] scaled = {hi[13:0], lo[15:12]};
+  wire signed [15:0] c_sel = sel ? cx : cy;
   wire signed [17:0] c_ext = {{2{c_sel[15]}}, c_sel};
   wire signed [17:0] next_v = scaled + c_ext;
 
@@ -108,16 +98,24 @@ module mandelbrot_core (
   // later. Check before narrowing: an escaped result can exceed Q4.12 range.
   wire next_v_out = next_v > 18'sd8192 || next_v < -18'sd8192;
 
-  // acc needs no reset: it is loaded every cycle and only read in phases 1
-  // and 3, after phase 0/2 of the same iteration has written it.
+  // The product register needs no reset: the start cycle and every load
+  // cycle load it before a step reads it.
+  //   start:           multiplier y = 0 (product 0 of iteration 1)
+  //   load, sel = 0:   multiplier x - y (product 1)
+  //   load, sel = 1:   multiplier new y (product 0 of the next iteration)
   always @(posedge clk) begin
-    acc <= sq;
-    if (phase == 2'd1) acc[15:0] <= next_v[15:0];
+    if (!busy || load) begin
+      hi <= 16'sd0;
+      lo <= !busy ? 16'd0 : sel ? y_new : xy;
+    end else begin
+      hi <= acc[16:1];
+      lo <= {acc[0], lo[15:1]};
+    end
   end
 
-  // The last iteration's phase 3, the final cycle of the run: iteration
-  // number step > max_iteration, i.e. step >= N.
-  assign last = busy && phase == 2'd3 && step > {1'b0, max_iteration};
+  // The last iteration's product 1 load cycle, the final cycle of the run:
+  // iteration number step > max_iteration, i.e. step >= N.
+  assign last = busy && sel && load && step > {1'b0, max_iteration};
 
   // Only busy and done are reset (the reset is applied last, so it overrides
   // just those two). Everything else is loaded by start, or written in the
@@ -131,34 +129,37 @@ module mandelbrot_core (
         x <= 16'sd0;
         y <= 16'sd0;
         step <= 11'd1;
-        phase <= 2'd0;
+        sel <= 1'b0;
+        bcnt <= 5'd0;
         busy <= 1'b1;
         escaped <= 1'b0;
       end
+    end else if (!load) begin
+      bcnt <= bcnt + 5'd1;
     end else begin
-      phase <= phase + 2'd1;
+      bcnt <= 5'd0;
+      sel <= !sel;
 
-      case (phase)
-        2'd1: y_next_out <= next_v_out;
-        2'd2: y <= acc[15:0];
-        2'd3: begin
-          x <= next_v[15:0];
-          // iteration_count follows step until the point escapes, so it
-          // ends at the escape iteration, or at N for a bounded point.
-          if (!escaped) begin
-            iteration_count <= step;
-            if (y_next_out || next_v_out) escaped <= 1'b1;
-          end
-
-          if (last) begin
-            busy <= 1'b0;
-            done <= 1'b1;
-          end else begin
-            step <= step + 11'd1;
-          end
+      if (!sel) begin
+        y_new <= next_v[15:0];
+        y_next_out <= next_v_out;
+      end else begin
+        x <= next_v[15:0];
+        y <= y_new;
+        // iteration_count follows step until the point escapes, so it
+        // ends at the escape iteration, or at N for a bounded point.
+        if (!escaped) begin
+          iteration_count <= step;
+          if (y_next_out || next_v_out) escaped <= 1'b1;
         end
-        default: ;
-      endcase
+
+        if (last) begin
+          busy <= 1'b0;
+          done <= 1'b1;
+        end else begin
+          step <= step + 11'd1;
+        end
+      end
     end
 
     if (!rst_n) begin

@@ -49,13 +49,14 @@ left edge of each row is found without a multiplier by subtracting `step` from c
 row and overlaps the last pixel of the previous row.
 
 The top 16 bits of each pixel coordinate (signed Q4.12) are evaluated by a
-sequential Mandelbrot core with a single shared squarer that takes four clock
-cycles per iteration. The core reads the iteration count when it starts a
-pixel. Each pixel takes one load cycle plus 4 cycles per iteration (it always
-runs every iteration, even if the point escapes earlier), so with 16
-iterations a new result is produced every 65 clock cycles within a row. A full
-frame then takes about 25 million cycles, or about 12.6 s at 2 MHz; with 64
-iterations, about 99 million cycles, or about 50 s.
+sequential Mandelbrot core with a single radix-2 shift-add multiplier that
+takes 34 clock cycles per iteration (two 16 x 16 multiplications of 17 cycles
+each). The core reads the iteration count when it starts a pixel. Each pixel
+takes one load cycle plus 34 cycles per iteration (it always runs every
+iteration, even if the point escapes earlier), so with 16 iterations a new
+result is produced every 545 clock cycles within a row. A full 800 x 480
+frame then takes about 210 million cycles, or about 4.2 s at 50 MHz; with 128
+iterations, about 33 s, and with 1024 iterations, about 4.5 minutes.
 
 The pixels are only output through the SPI pixel stream (below), in both
 modes; the dedicated outputs `uo_out` are unused and stay 0. Each pixel is

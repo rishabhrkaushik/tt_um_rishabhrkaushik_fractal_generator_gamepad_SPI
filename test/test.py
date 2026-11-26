@@ -23,9 +23,13 @@ STEP_MAX = 1 << 30
 
 
 
+# Core cycles per iteration: two 17-cycle radix-2 shift-add multiplications.
+CYCLES_PER_ITER = 34
+
+
 def cycles_per_result(max_iteration=MAX_ITERATION):
-    """Each pixel takes 1 load cycle plus 4 cycles per iteration."""
-    return 4 * max_iteration + 1
+    """Each pixel takes 1 load cycle plus CYCLES_PER_ITER per iteration."""
+    return CYCLES_PER_ITER * max_iteration + 1
 
 
 CYCLES_PER_RESULT = cycles_per_result()
@@ -612,9 +616,9 @@ async def test_core(dut):
         dut.core_start.value = 0
         # The inputs are not latched: they stay unchanged during the run.
 
-        # Exactly 4 * MAX_ITERATION cycles from start to done, regardless of
+        # Exactly CYCLES_PER_ITER * MAX_ITERATION cycles from start to done, regardless of
         # escape.
-        for _ in range(4 * MAX_ITERATION):
+        for _ in range(CYCLES_PER_ITER * MAX_ITERATION):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
             await rising_then_settle(dut)
@@ -817,7 +821,7 @@ async def test_max_iteration(dut):
     check_iter(iters)
 
     # Standalone core: every point runs all max_iteration iterations, exactly
-    # 4 cycles each, whether it escapes or not. The core does not latch
+    # CYCLES_PER_ITER cycles each, whether it escapes or not. The core does not latch
     # max_iteration, so it is held during each point (see below for a change).
     # -0.75 + 0.01i escapes after more than 255 iterations.
     deep = (-0.75, 0.01)
@@ -833,11 +837,11 @@ async def test_max_iteration(dut):
         dut.core_start.value = 1
         await rising_then_settle(dut)
         dut.core_start.value = 0
-        for i in range(4 * n):
+        for i in range(CYCLES_PER_ITER * n):
             assert int(dut.core_busy.value) == 1
             assert int(dut.core_done.value) == 0
-            # last marks the final cycle (phase 3 of iteration n).
-            assert int(dut.core_last.value) == (i == 4 * n - 1)
+            # last marks the final cycle of iteration n.
+            assert int(dut.core_last.value) == (i == CYCLES_PER_ITER * n - 1)
             await rising_then_settle(dut)
         assert int(dut.core_done.value) == 1
         assert int(dut.core_last.value) == 0
@@ -854,12 +858,12 @@ async def test_max_iteration(dut):
     dut.core_start.value = 1
     await rising_then_settle(dut)
     dut.core_start.value = 0
-    await rising_then_settle(dut, 4 * 10)
+    await rising_then_settle(dut, CYCLES_PER_ITER * 10)
     dut.core_max_iteration.value = 5
-    for i in range(4):
+    for i in range(CYCLES_PER_ITER):
         assert int(dut.core_busy.value) == 1
         assert int(dut.core_done.value) == 0
-        assert int(dut.core_last.value) == (i == 3)
+        assert int(dut.core_last.value) == (i == CYCLES_PER_ITER - 1)
         await rising_then_settle(dut)
     assert int(dut.core_done.value) == 1
     assert int(dut.core_busy.value) == 0
