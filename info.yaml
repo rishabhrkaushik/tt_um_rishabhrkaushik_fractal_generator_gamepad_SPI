@@ -36,7 +36,7 @@ pinout:
   ui[7]: "SPI_MODE"
 
   # Outputs
-  uo[0]: ""
+  uo[0]: "FRAME_IRQ_N"
   uo[1]: ""
   uo[2]: ""
   uo[3]: ""

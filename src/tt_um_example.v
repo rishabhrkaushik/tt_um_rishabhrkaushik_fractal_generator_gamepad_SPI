@@ -497,6 +497,17 @@ module tt_um_example (
   // core_done counts too: the core is no longer busy in that cycle, but its
   // pixel only reaches fifo_count on the next edge.
   wire busy = state != IDLE || ((core_busy || core_done) && !drop_pixel);
+
+  // Frame interrupt on uo_out[0], active low and registered (glitch free):
+  // high after reset and while idle, low from the edge that samples a frame
+  // start (Start press or SPI ctrl start) until the edge after the frame
+  // has ended (finished, or stopped and its running pixel done) and every
+  // pixel has been read from the stream FIFO. A pixel counts as read once
+  // its low byte has been clocked out. A restart keeps it low.
+  reg frame_irq_n;
+  always @(posedge clk) begin
+    frame_irq_n <= !rst_n || !(frame_start || busy || fifo_count != 3'd0);
+  end
   wire [31:0] status = {21'd0, fifo_count, 5'd0, julia, spi_mode, busy};
 
   reg [31:0] reg_rd;
@@ -553,9 +564,10 @@ module tt_um_example (
     end
   end
 
-  // The dedicated outputs are unused. MISO drives only while CS_N is low;
-  // all other bidirectional pins are inputs.
-  assign uo_out  = 8'd0;
+  // uo_out[0] is the frame interrupt, the other dedicated outputs are
+  // unused. MISO drives only while CS_N is low; all other bidirectional pins
+  // are inputs.
+  assign uo_out  = {7'd0, frame_irq_n};
   assign uio_out = {5'b0, spi_miso, 2'b0};
   assign uio_oe  = {5'b0, !uio_in[0], 2'b0};
 

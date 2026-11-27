@@ -311,9 +311,13 @@ async def pad_05_start_and_frame_control(dut):
     # Start renders the current view.
     if mon:
         mon.clear()
+    assert tt.irq_n == 1
     assert await report(tt, regs, pad_report("start"))
+    assert tt.irq_n == 0, "FRAME_IRQ_N must fall on a Start press"
     await report(tt, regs, 0, check=False)
     await render_check(regs)
+    await tt.cycles(2)
+    assert tt.irq_n == 1, "FRAME_IRQ_N must rise when the frame finishes"
 
     # L, R: no change, no frame.
     for b in ("l", "r"):

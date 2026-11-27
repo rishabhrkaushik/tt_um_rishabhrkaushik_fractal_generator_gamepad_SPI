@@ -6,7 +6,10 @@ Pins (from tt_um_example.v):
   ui_in[4]   gamepad latch, ui_in[5] gamepad clk, ui_in[6] gamepad data
   uio_in[0]  CS_N, uio_in[1] MOSI, uio_in[3] SCK, uio_out[2] MISO
              (uio_oe[2] = !CS_N, every other uio pin is an input)
-  uo_out     unused, always 0
+  uo_out[0]  FRAME_IRQ_N: 1 after reset and when idle, 0 from the edge that
+             samples a frame start until the edge after busy is 0 and the
+             stream FIFO is empty
+  uo_out     bits 7:1 unused, always 0
 
 All SPI and gamepad pin changes happen half way through a clock cycle (on
 the falling clk edge) when their period is a multiple of the clock period,
@@ -77,10 +80,35 @@ class TT:
             self.dut.core_cy.value = 0
             self.dut.core_max_iteration.value = 0
         await self.cycles(reset_cycles)
+        if RTL:
+            cocotb.start_soon(self._check_irq())
         await FallingEdge(self.dut.clk)
         self.dut.rst_n.value = 1
         await self.cycles(4)  # Mode synchronizer settles.
         await FallingEdge(self.dut.clk)
+
+    @property
+    def irq_n(self):
+        """uo_out[0], the active-low frame interrupt."""
+        return int(self.dut.uo_out.value) & 1
+
+    async def _check_irq(self):
+        """RTL, every cycle: uo_out[0] is the registered
+        !(frame_start || busy || fifo_count), 1 while rst_n is low. Inputs change on
+        falling edges, so the values read there are the ones the next rising
+        edge samples."""
+        top = self.dut.user_project
+        expected = None
+        while True:
+            await FallingEdge(self.dut.clk)
+            await ReadOnly()
+            if expected is not None:
+                assert self.irq_n == expected, \
+                    f"FRAME_IRQ_N {self.irq_n} != {expected} at {self.cycle}"
+            expected = int(not int(self.dut.rst_n.value) or
+                           not (int(top.frame_start.value) or
+                                int(top.busy.value) or
+                                int(top.fifo_count.value)))
 
     async def set_mode(self, spi_mode):
         """Change ui_in[7] and wait for its 2-flop synchronizer."""
@@ -90,9 +118,10 @@ class TT:
         await FallingEdge(self.dut.clk)
 
     def check_static_outputs(self):
-        """uo_out is unused; only MISO (uio[2]) may ever be driven."""
+        """uo_out[7:1] are unused (uo_out[0] is checked by _check_irq);
+        only MISO (uio[2]) may ever be driven."""
         cs_low = not (self.uio >> CS) & 1
-        assert int(self.dut.uo_out.value) == 0, "uo_out must stay 0"
+        assert int(self.dut.uo_out.value) & ~1 == 0, "uo_out[7:1] must stay 0"
         assert int(self.dut.uio_oe.value) == (0x04 if cs_low else 0x00), \
             f"uio_oe {int(self.dut.uio_oe.value):#04x} with CS_N={int(not cs_low)}"
         assert int(self.dut.uio_out.value) & ~0x04 == 0, "only MISO may drive"

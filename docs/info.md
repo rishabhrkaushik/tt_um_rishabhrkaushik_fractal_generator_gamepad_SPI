@@ -90,10 +90,26 @@ earlier Q4.12 core, so frames stay clean to about 8192x and usable to about
 core coordinates and the image smears.
 
 The pixels are only output through the SPI pixel stream (below), in both
-modes; the dedicated outputs `uo_out` are unused and stay 0. Each pixel is
+modes. Each pixel is
 16 bits: the escape iteration, or zero when the point remained bounded
 through all iterations. A low `rst_n` synchronously clears the coordinates,
 the scan, the core and the stream.
+
+### Frame interrupt
+
+`uo_out[0]` (`FRAME_IRQ_N`) is an active-low frame interrupt, in both modes.
+It is high after reset and while no frame is rendering. It goes low on the
+clock edge that accepts a frame start (a Start press in gamepad mode, or a
+`ctrl` write with bit 0 set in SPI mode) and goes back high once the frame
+has ended and its last pixel has been read: one clock after the `ctrl` busy
+bit is 0 and the stream FIFO is empty. The frame ends when its last pixel
+has been computed, or when it is stopped (any view change, or a `ctrl`
+write with bit 0 clear); after a stop, the pixels already in the FIFO and
+the one that was running still have to be read. A pixel counts as read
+once its low byte has been clocked out, so the rise comes 4 clocks after the
+last SCK edge of the stream read that empties the FIFO. A restart during a
+frame keeps it low. The other dedicated outputs, `uo_out[7:1]`,
+are unused and stay 0.
 
 ### SPI mode
 
@@ -219,11 +235,18 @@ write(8, q4_28(-0.8), q4_28(0.156))
 write(6, 3)                             # Start, Julia.
 ```
 
+To know when a frame is complete without polling `ctrl`, connect
+`uo_out[0]` (`FRAME_IRQ_N`) to a GPIO interrupt: it goes low when the frame
+starts and rises once every pixel of the frame has been read from the
+stream. The FIFO holds only 4 pixels, so a frame only progresses while the
+stream is being read: keep reading it until the rising edge.
+
 ## External hardware
 
 [Gamepad Pmod](https://store.tinytapeout.com/products/Gamepad-Pmod-p741891425)
 with an SNES-style controller, on the input Pmod (`ui_in[4]` latch, `ui_in[5]`
-clock, `ui_in[6]` data), for gamepad mode. For SPI mode, an SPI master (for
+clock, `ui_in[6]` data), for gamepad mode. Optionally, a GPIO interrupt input
+on `uo_out[0]` (`FRAME_IRQ_N`). For SPI mode, an SPI master (for
 example the RP2040 on the Tiny Tapeout demo board) on the bidirectional Pmod
 (`uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]` SCK), and `ui_in[7]`
 high. The SPI master is needed in gamepad mode too, to read the pixels.

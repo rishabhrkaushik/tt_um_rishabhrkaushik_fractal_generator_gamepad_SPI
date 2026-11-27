@@ -75,6 +75,7 @@ async def spi_01_reset_values_and_pins(dut):
     tt = TT(dut)
     await tt.start(spi_mode=True)
     tt.check_static_outputs()
+    assert tt.irq_n == 1, "FRAME_IRQ_N must be high after reset"
 
     assert await tt.spi.read(REG_CX, 7) == RESET_REGS + [0b10]
     for addr, v in enumerate(RESET_REGS + [0b10]):
@@ -358,14 +359,33 @@ async def spi_07_handoff_cycle_timing(dut):
     # Frame start and stop on the same third edge.
     await setup_frame(tt, **SMALL)
     mon = RtlMonitor(tt)
+    irq = []
+
+    async def watch_irq():
+        while True:
+            await top.frame_irq_n.value_change
+            await ReadOnly()
+            irq.append((tt.cycle, int(top.frame_irq_n.value)))
+
+    irq_task = cocotb.start_soon(watch_irq())
     await tt.spi.start_frame()
     c = tt.spi.last_rise_cycle
     assert mon.frame_starts == [c + 2], mon.frame_starts  # Sampled at c + 3.
     await tt.cycles(40)
     await tt.spi.write(REG_HEIGHT, 3)  # Same value: still stops the frame.
-    c = tt.spi.last_rise_cycle
     await tt.cycles(5)
     assert int(top.state.value) == 0, "frame must stop"
+    # FRAME_IRQ_N falls on the edge that samples the start, and stays low
+    # until the pixel running at the stop has been computed and read: it
+    # rises on the edge after the pop request lands (last SCK edge + 3).
+    await wait_fifo(tt, 1)
+    await tt.cycles(10)
+    assert irq == [(c + 3, 0)], (c, irq)
+    assert (await tt.spi.stream(1))[0] != 0xFFFF
+    c3 = tt.spi.last_rise_cycle
+    await tt.cycles(10)
+    irq_task.cancel()
+    assert irq == [(c + 3, 0), (c3 + 4, 1)], (c, c3, irq)
     mon.stop()
 
 
@@ -380,11 +400,17 @@ async def spi_08_ctrl_start_stop_restart(dut):
     expected = render(**f)
     mon = RtlMonitor(tt) if RTL else None
 
-    # Start: busy at once; frame read back exactly; busy then 0.
+    # Start: busy and FRAME_IRQ_N low at once; frame read back exactly;
+    # busy then 0 and, with the stream read empty, FRAME_IRQ_N high again.
+    assert tt.irq_n == 1
     await tt.spi.start_frame()
+    await tt.cycles(4)
+    assert tt.irq_n == 0, "FRAME_IRQ_N must fall on a ctrl start"
     assert (await tt.spi.status())[0] == 1
     assert await tt.spi.collect(12) == expected
     assert await wait_idle(tt) == 0
+    await tt.cycles(2)
+    assert tt.irq_n == 1, "FRAME_IRQ_N must rise when the frame finishes"
     assert await tt.spi.stream(3) == [0xFFFF] * 3
 
     # FIFO full: 4 pixels, frame still busy (stalled), nothing lost.
@@ -392,6 +418,7 @@ async def spi_08_ctrl_start_stop_restart(dut):
     assert await wait_fifo(tt, 4) == 1, "a full FIFO must stall the frame"
     await tt.cycles(3000)  # 5 pixel periods: no progress.
     assert await tt.spi.status() == (1, 1, 4)
+    assert tt.irq_n == 0
     got = await tt.spi.stream(2)
     assert got == expected[:2]
     assert await wait_fifo(tt, 4) == 1
@@ -417,7 +444,12 @@ async def spi_08_ctrl_start_stop_restart(dut):
         else:
             await tt.spi.write(addr, regs.read(addr))  # Same value.
         await wait_idle(tt)
+        fifo = (await tt.spi.status())[2]
+        assert tt.irq_n == (0 if fifo else 1), \
+            f"stop via {addr}: FRAME_IRQ_N with {fifo} pixels unread"
         rest = [p for p in await tt.spi.stream(12) if p != 0xFFFF]
+        assert tt.irq_n == 1, f"FRAME_IRQ_N must rise after stop via {addr}"
+
         await tt.cycles(3000)
         assert await tt.spi.stream(4) == [0xFFFF] * 4, "frame kept going"
         got += rest
