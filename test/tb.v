@@ -89,8 +89,8 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  // Replace tt_um_example with your module name:
-  tt_um_example user_project (
+  // Replace tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI with your module name:
+  tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI user_project (
 
       // Include power ports for the Gate Level test:
 `ifdef GL_TEST

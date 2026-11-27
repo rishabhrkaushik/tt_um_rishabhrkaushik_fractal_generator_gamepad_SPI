@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test 2: gamepad Pmod receiver and every gamepad control.
 
-Written from src/gamepad_pmod.v and the press rules in src/tt_um_example.v.
+Written from src/gamepad_pmod.v and the press rules in src/tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v.
 Register effects are read back over SPI (reads work in gamepad mode) and
 compared with mandel_model.Regs; (RTL) the decoded buttons are checked on
 the testbench's second receiver, and press effects at exact clock cycles.

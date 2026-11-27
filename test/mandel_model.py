@@ -8,9 +8,9 @@ so the tests can compare every pixel and register value exactly:
                                    early exit at the first escaping value;
                                    Mandelbrot (z0 = 0, c = pixel) or Julia
                                    (z0 = pixel, c = J)
-  frame scan    tt_um_example.v:   pixel (col, row) coordinates, Q4.28 mod 16
-  registers     tt_um_example.v:   SPI write clamps, gamepad press rules
-  timing        tt_um_example.v:   cycle of every pixel start and frame end
+  frame scan    tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v:   pixel (col, row) coordinates, Q4.28 mod 16
+  registers     tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v:   SPI write clamps, gamepad press rules
+  timing        tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v:   cycle of every pixel start and frame end
 """
 
 MASK32 = 0xFFFFFFFF
@@ -29,7 +29,7 @@ CORE_MIN = -(1 << (CORE_W - 1))
 ITER_CYCLES = 2 * (CORE_W // 2 + 1)
 Y_CYCLES = ITER_CYCLES // 2
 
-# Reset values (tt_um_example.v reset block).
+# Reset values (tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v reset block).
 STEP_RESET = 0x00147000  # 327 * 2^12, 0.0049896
 WIDTH_RESET = 800
 HEIGHT_RESET = 480
@@ -333,7 +333,7 @@ def spi_iter_value(v):
 
 
 class Regs:
-    """View registers and the gamepad press rules of tt_um_example.v."""
+    """View registers and the gamepad press rules of tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v."""
 
     def __init__(self):
         self.cx = 0

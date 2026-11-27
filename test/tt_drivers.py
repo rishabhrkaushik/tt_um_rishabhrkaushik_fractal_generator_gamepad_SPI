@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""cocotb pin drivers for tt_um_example: SPI master, gamepad Pmod, reset.
+"""cocotb pin drivers for tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI: SPI master, gamepad Pmod, reset.
 
-Pins (from tt_um_example.v):
+Pins (from tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v):
   ui_in[7]   mode: 1 = SPI controls the view, 0 = gamepad
   ui_in[4]   gamepad latch, ui_in[5] gamepad clk, ui_in[6] gamepad data
   uio_in[0]  CS_N, uio_in[1] MOSI, uio_in[3] SCK, uio_out[2] MISO

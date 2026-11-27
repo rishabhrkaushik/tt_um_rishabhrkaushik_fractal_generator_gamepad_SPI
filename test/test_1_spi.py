@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test 1: SPI register interface and pixel stream, including edge cases.
 
-Written from src/spi_slave.v and the register map in src/tt_um_example.v.
+Written from src/spi_slave.v and the register map in src/tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v.
 Every check is exact: register values against mandel_model.Regs, pixels
 against the bit-exact model, and (RTL) hand-off latency in clock cycles.
 """

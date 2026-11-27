@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Test 4: full-size views recorded from the SPI pixel stream.
 
-Each job is one Verilator simulation of tt_um_example driven only through
+Each job is one Verilator simulation of tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI driven only through
 its pins (harness.cpp): gamepad presses for pans/zooms/iteration changes,
 Select (Julia mode) and Start, or SPI register writes for exact coordinates
 and Julia constants, then the whole frame is read over the SPI stream. For
@@ -60,7 +60,7 @@ from mandel_model import (CTRL_JULIA, CTRL_START, PAD_BITS,  # noqa: E402
                           Regs, frame_cycles, q4_28, render_np, u32)
 
 SRC = os.path.join(TEST, "..", "src")
-SOURCES = ["tt_um_example.v", "mandelbrot_core.v", "gamepad_pmod.v",
+SOURCES = ["tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v", "mandelbrot_core.v", "gamepad_pmod.v",
            "spi_slave.v"]
 BUILD = os.path.join(HERE, "build")
 OUT = os.environ.get("STREAM_DIR", os.path.join(HERE, "out"))
@@ -344,7 +344,7 @@ def build():
     cmd = ["verilator", "--cc", "--exe", "--build", "-j", "8", "-O3",
            "--x-assign", "fast", "--x-initial", "fast", "--noassert",
            "-Wno-fatal", "-Wno-lint", "-Wno-style",
-           "--top-module", "tt_um_example", "-Mdir", BUILD,
+           "--top-module", "tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI", "-Mdir", BUILD,
            "-o", "Vharness", "-CFLAGS", "-O2"]
     cmd += [os.path.join(SRC, s) for s in SOURCES]
     cmd += [os.path.join(HERE, "harness.cpp")]
