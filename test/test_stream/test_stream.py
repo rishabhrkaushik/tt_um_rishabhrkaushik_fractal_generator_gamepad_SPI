@@ -3,12 +3,17 @@
 """Test 4: full-size views recorded from the SPI pixel stream.
 
 Each job is one Verilator simulation of tt_um_example driven only through
-its pins (harness.cpp): gamepad presses for pans/zooms/iteration changes and
-Start, or SPI register writes for exact coordinates, then the whole frame is
-read over the SPI stream. For every frame:
-  - registers 0..5 are read back and compared with mandel_model.Regs
-    (checks the gamepad navigation arithmetic over hundreds of presses),
-  - every pixel is compared with the bit-exact model (render_np),
+its pins (harness.cpp): gamepad presses for pans/zooms/iteration changes,
+Select (Julia mode) and Start, or SPI register writes for exact coordinates
+and Julia constants, then the whole frame is read over the SPI stream. For
+every frame:
+  - registers 0..5, 8 and 9 (jx, jy) are read back and compared with
+    mandel_model.Regs (checks the gamepad navigation arithmetic over
+    hundreds of presses, and the Julia constant Select takes from the centre),
+  - the status register after the frame: not busy, the control mode and the
+    fractal (Julia bit),
+  - every pixel is compared with the bit-exact model (render_np, Mandelbrot
+    or Julia),
   - the stream must finish within a few hundred cycles of the model's frame
     time (from every pixel's run length, which early exit makes depend on
     the point). Where pixels finish faster than the harness reads them
@@ -16,10 +21,11 @@ read over the SPI stream. For every frame:
     allowed lateness grows by that read deficit.
 The frames are saved in the format view_frames.py reads, one .npz per frame
 size (out/mandelbrot_frames.npz for 800x480, out/mandelbrot_frames_1920x1080
-.npz), and view_frames.py --save writes out/frame_N.png for all of them.
+.npz; Julia frames are in the same files, labelled with their constant), and
+view_frames.py --save writes out/frame_N.png for all of them.
 
-Jobs run in parallel, longest first; the whole set (~31 G cycles at ~11 M
-cycles/s per job) takes ~15 min of wall time on an 8+ core machine, most of
+Jobs run in parallel, longest first; the whole set (~40 G cycles at ~11 M
+cycles/s per job) takes ~18 min of wall time on an 8+ core machine, most of
 it the seahorse 16x N=1024 frame (10 G cycles: 84% of its pixels are inside
 the set and run all 1024 iterations). With early exit a pixel takes 30
 cycles per iteration up to its escape, so frame time depends on the image;
@@ -49,9 +55,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEST = os.path.dirname(HERE)
 sys.path.insert(0, TEST)  # mandel_model.py
 
-from mandel_model import (CTRL_START, PAD_BITS, REG_CTRL,  # noqa: E402
-                          REG_HEIGHT, REG_WIDTH, Regs,
-                          frame_cycles, q4_28, render_np, u32)
+from mandel_model import (CTRL_JULIA, CTRL_START, PAD_BITS,  # noqa: E402
+                          REG_CTRL, REG_HEIGHT, REG_JX, REG_JY, REG_WIDTH,
+                          Regs, frame_cycles, q4_28, render_np, u32)
 
 SRC = os.path.join(TEST, "..", "src")
 SOURCES = ["tt_um_example.v", "mandelbrot_core.v", "gamepad_pmod.v",
@@ -76,9 +82,15 @@ def frame_model(r):
     both (height, width); cached, as it is used for the job list, the
     progress estimate and the check."""
     key = (r.cx, r.cy, r.step, r.max_iter, r.width, r.height)
-    if key not in _frames:
-        _frames[key] = render_np(*key, with_cycles=True)
-    return _frames[key]
+    julia = r.julia_c
+    if key + (julia,) not in _frames:
+        _frames[key + (julia,)] = render_np(*key, with_cycles=True,
+                                            julia=julia)
+    return _frames[key + (julia,)]
+
+
+# Registers read back before every frame: the view and the Julia constant.
+READ_REGS = list(range(6)) + [REG_JX, REG_JY]
 
 
 # --------------------------------------------------------------------------
@@ -164,23 +176,36 @@ class Script:
         self.spi(0, q4_28(x)).spi(1, q4_28(y)).spi(2, step)
         return self.spi(3, max_iter)
 
+    def julia(self, x, y):
+        """Julia mode with constant x + yi over SPI (SPI mode): jx, jy, then
+        a ctrl write with the Julia bit and no start."""
+        if not self.spi_mode:
+            self.mode(True)
+        self.spi(REG_JX, q4_28(x)).spi(REG_JY, q4_28(y))
+        return self.spi(REG_CTRL, CTRL_JULIA)
+
     def shot(self, name, label):
-        """Read back the registers, start the frame, stream it."""
+        """Read back the registers, start the frame, stream it. In SPI mode
+        the start is a ctrl write, which keeps the current fractal."""
         r = self.regs.copy()
-        self.lines += [f"r {a}" for a in range(6)]
+        self.lines += [f"r {a}" for a in READ_REGS]
         if self.spi_mode:
-            self.lines.append(f"w {REG_CTRL} {CTRL_START:08x}")
+            ctrl = CTRL_START | (CTRL_JULIA if r.julia else 0)
+            self.lines.append(f"w {REG_CTRL} {ctrl:08x}")
         else:
             self.lines += [f"pad {1 << PAD_BITS['start']:03x}", "pad 000"]
         self.lines.append(f"stream {r.width * r.height} {{OUT}}/{name}.bin")
         self.lines.append(f"r {REG_CTRL}")
-        self.shots.append((name, label, r))
+        if r.julia:
+            label += f", Julia c = {r.jx / (1 << 28):+.6f} " \
+                     f"{r.jy / (1 << 28):+.6f}i"
+        self.shots.append((name, label, r, self.spi_mode))
         return self
 
     def cycles(self):
         return sum(frame_cycles(r.width, r.height, r.max_iter,
                                 frame_model(r)[1].ravel())
-                   for _, _, r in self.shots)
+                   for _, _, r, _ in self.shots)
 
 
 # --------------------------------------------------------------------------
@@ -195,6 +220,12 @@ MINI_BROT = (-1.7685, 0.0)
 # Seahorse valley spiral centre, detailed down to the Q4.24 limit.
 SPIRAL = (-0.743643887037151, 0.131825904205330)
 S0 = 0x147000  # Reset step: 1x zoom. S0 >> k is 2^k x zoom.
+# Julia constants.
+RABBIT = (-0.123, 0.745)
+SIEGEL = (-0.390541, -0.586788)
+DENDRITE = (0.0, 1.0)
+JSPIRAL = (-0.8, 0.156)
+JULIA_ARM = (0.3, 0.25)  # A spiral arm of the seahorse-valley Julia set.
 
 
 def jobs():
@@ -268,6 +299,38 @@ def jobs():
               .goto(*SPIRAL, S0 >> 16, 511)
               .shot("17_spiral_65536x_n512", "seahorse spiral 65536x, N=512 "
                     "(below Q4.24 pixel resolution)")))
+
+    # Julia sets (z0 = pixel, c = J). With the gamepad: pan to the seahorse
+    # valley, Select takes the centre as J (Q4.24), pan back to 0 + 0i and
+    # render; then 4x zoom on a spiral arm, still in Julia mode, and Select
+    # back to the Mandelbrot set at the same view.
+    j.append(("julia_pad", Script()
+              .pan_to(*SEAHORSE).press("select").pan_to(0, 0).iterations(64)
+              .shot("18_julia_seahorse_1x_n64", "Julia 1x, N=64 (gamepad: "
+                    "pans, Select at the seahorse valley)")
+              .pan_to(*JULIA_ARM).zoom(2).iterations(256)
+              .shot("19_julia_seahorse_4x_n256", "Julia 4x, N=256 (gamepad "
+                    "pans + zoom)")
+              .press("select")
+              .shot("20_mandelbrot_after_julia_4x_n256", "Mandelbrot 4x, "
+                    "N=256 (Select back from Julia mode)")))
+    # Exact constants over SPI (jx/jy registers, ctrl bit 1).
+    for i, (name, c, step, n, label) in enumerate((
+            ("rabbit", RABBIT, S0, 128, "Douady rabbit"),
+            ("siegel", SIEGEL, S0, 256, "Siegel disk"),
+            ("dendrite", DENDRITE, S0, 256, "dendrite c = i"),
+            ("spiral", JSPIRAL, S0, 256, "spirals"),
+            ("spiral_16x", JSPIRAL, S0 >> 4, 512, "spirals"),
+            ), 21):
+        zoom = S0 // step
+        j.append((f"julia_{name}", Script()
+                  .goto(0, 0, step, n - 1).julia(*c)
+                  .shot(f"{i}_julia_{name}_n{n}",
+                        f"Julia {label} {zoom}x, N={n}")))
+    j.append(("fullhd_julia", Script()
+              .size(1920, 1080).goto(0, 0, S0 >> 1, 255).julia(*JSPIRAL)
+              .shot("26_fullhd_julia_spiral_2x_n256",
+                    "1920x1080 Julia spirals 2x, N=256")))
     return j
 
 
@@ -327,14 +390,21 @@ def check_job(name, script, out_lines, log):
                if line.startswith("stream ")]
     errors = []
     results = []
-    for i, (shot, label, r) in enumerate(script.shots):
-        regs = reads[7 * i:7 * i + 6]
+    per_shot = len(READ_REGS) + 1  # Registers before, status after.
+    for i, (shot, label, r, spi_mode) in enumerate(script.shots):
+        regs = reads[per_shot * i:per_shot * i + len(READ_REGS)]
         got = [int(v, 16) for _, _, v in regs]
-        exp = [r.read(a) for a in range(6)]
+        exp = [r.read(a) for a in READ_REGS]
         if got != exp:
-            errors.append(f"{shot}: registers {[hex(g) for g in got]} != "
+            errors.append(f"{shot}: registers {READ_REGS} "
+                          f"{[hex(g) for g in got]} != "
                           f"{[hex(e) for e in exp]}")
-        status = int(reads[7 * i + 6][2], 16)
+        status = int(reads[per_shot * (i + 1) - 1][2], 16)
+        exp_status = (int(spi_mode) << 1) | (int(r.julia) << 2)
+        if status & 0x7 != exp_status:
+            errors.append(f"{shot}: status {status:#x} after the frame, "
+                          f"bits 2:0 should be {exp_status:#05b} (julia, "
+                          f"SPI mode, not busy)")
         raw = os.path.join(OUT, f"{shot}.bin")
         px = np.fromfile(raw, dtype="<u2").reshape(r.height, r.width)
         os.remove(raw)
@@ -350,10 +420,9 @@ def check_job(name, script, out_lines, log):
                 <= fc + STREAM_LATE + deficit):
             errors.append(f"{shot}: stream took {streams[i]} cycles, frame "
                           f"model {fc} (+ up to {deficit} read deficit)")
-        if status & 1:
-            errors.append(f"{shot}: still busy after the last pixel")
         results.append((shot, label, r, px, not len(bad)))
-        log(f"  [{name}] {shot}: {r.width}x{r.height} N={r.max_iter + 1} "
+        log(f"  [{name}] {shot}: {r.width}x{r.height} N={r.max_iter + 1}"
+            f"{' Julia' if r.julia else ''} "
             f"{'pixels ok' if not len(bad) else 'PIXELS DIFFER'}, "
             f"{fc / 1e6:.0f} M cycles, {100 * float((px == 0).mean()):.0f}% "
             f"inside")
