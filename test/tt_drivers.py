@@ -153,12 +153,17 @@ class Spi:
         tt = self.tt
         nbits = 8 * len(data) if nbits is None else nbits
         bits = [(data[i // 8] >> (7 - i % 8)) & 1 for i in range(nbits)]
+        idle = 1 if self.mode == 3 else 0
+        if (tt.uio >> SCK) & 1 != idle:
+            # Mode change: settle SCK at its idle level (CPOL) while CS_N is
+            # still high, as a real master does. Moving SCK in the same step
+            # as CS_N falls is a race that can clock in an extra bit.
+            tt.set_uio_bit(SCK, idle)
+            await self._half()
         if self.half_ns % CLK_NS == 0:
             await FallingEdge(tt.dut.clk)
         if phase_ns:
             await Timer(phase_ns, unit="ns")
-        idle = 1 if self.mode == 3 else 0
-        tt.set_uio_bit(SCK, idle)
         tt.set_uio_bit(CS, 0)
         if check_pins:
             await ReadOnly()
