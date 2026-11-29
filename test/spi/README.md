@@ -310,12 +310,14 @@ write lock, the real FIFO and frame) belongs to the top-level test bench.
    has no way to find the new frame's first pixel. SPI mode is not affected:
    the ctrl write is its own transaction, and the next stream read's fetch
    reloads `rd_data`. One possible fix is a frame-start marker word in the
-   stream (pixels are at most `0x400`, so e.g. `0xFFFE` is free).
+   stream (pixels are at most `0x400`, so e.g. `0xFFFE` is free). Chip test
+   7b (`test_07b_known_issue_restart_during_stream`) reproduces it as an
+   expected failure, and `docs/info.md` lists it as a known limitation.
 3. **The clock crossing assumes clk > SCK / 2 and cannot detect a
    violation.** There is no acknowledge: with a slower `clk` or faster SCK,
    reads return stale data and writes may use the next request's fields,
-   silently. S9 pins the budget down; `docs/info.md` could state the
-   minimum `clk` for a given SCK.
+   silently. S9 pins the budget down. `docs/info.md` states the rule
+   (`clk` > SCK / 2), but nothing in the design checks it.
 4. **62.5 MHz in mode 0 is tight on MISO.** MISO changes on the falling edge
    and the master samples on the next rising edge: 8 ns for clock-to-output,
    the Tiny Tapeout mux and pads, the board and the RP2040's input.
@@ -324,12 +326,12 @@ write lock, the real FIFO and frame) belongs to the top-level test bench.
    for the clock crossing, given gap 1.)
 5. **Write bursts also stop at address 7** (`addr_inc` holds 7 for writes
    too): a burst from 0 drops everything after ctrl, so `jx`/`jy` cannot
-   be written in the same burst. `docs/info.md` only says that a *stream
-   read* stays at 7.
+   be written in the same burst. `docs/info.md` now says so, next to the
+   read burst turning into a stream read at 7.
 6. **Every register read prefetches the next register** when its LSB is
    loaded. A read of 6 therefore issues a stream fetch. It is harmless (a
-   fetch never consumes a pixel), but it is undocumented and shows up in
-   waveforms as an extra request.
+   fetch never consumes a pixel), and shows up in waveforms as an extra
+   request. The SPI page of the project wiki describes it.
 7. **Reset and modes.** `rst_n` (synchronous to `clk`) is an asynchronous
    reset in the SCK domain whose release is not synchronized to SCK: do not
    clock SPI while `rst_n` is low or being released. SPI modes 1 and 2 are

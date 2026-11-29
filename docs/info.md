@@ -9,24 +9,35 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-The design renders an 800 x 480 pixel image of the Mandelbrot set, one escape
-iteration count per pixel. The frame centre c = cx + cy*i is moved around the
-plane with an SNES-style controller connected through the Tiny Tapeout Gamepad
-Pmod on `ui_in[6:4]`, and Start renders the frame.
+The design renders the Mandelbrot set or a Julia set, one escape iteration
+count per pixel, in a frame of `width` x `height` pixels (800 x 480 after
+reset, up to 2047 x 2047). `ui_in[7]` selects what controls the view: an
+SNES-style controller on the Tiny Tapeout Gamepad Pmod (`ui_in[6:4]`), or
+an SPI master on `uio[3:0]`. In both modes the pixels are read out over SPI.
 
-The centre is held internally as two signed Q4.28 values and starts at 0 + 0i
-after reset. Each press of Up or Down adds or subtracts `step` from cy; each
-press of Right or Left does the same for cx. `step` is 1342177 in Q4.28
-(approximately 0.005) after reset, and is also the distance between
-neighbouring pixels, so one press moves the image by one pixel. X halves `step`
-(zoom in) and B doubles it (zoom out); halving rounds down, and a press that
-would take `step` below 1 or above 2^30 does nothing. A doubles the number of
-escape iterations per pixel and Y halves it, from 16 after reset, within 1 to
-1024 (`max_iter` is a 10-bit register that holds the number of
-iterations minus 1). A press is counted when a button changes from released to pressed, so
-holding a button acts only once. Opposite directions, X and B, or A and Y
-pressed in the same report cancel out, Select switches between the
-Mandelbrot set and a Julia set (below), and L and R are ignored.
+The frame centre c = cx + cy*i is held as two signed Q4.28 values and
+starts at 0 + 0i after reset. Each press of Up or Down adds or subtracts
+`step` from cy; each press of Right or Left does the same for cx. `step` is
+also the distance between neighbouring pixels, so one press moves the image
+by one pixel. After reset `step` is 0x00147000 (327 x 2^12, about 0.00499):
+0.005 rounded down to a multiple of 2^12, so that the 800 x 480 frame lies
+within +/-2 by +/-1.2, the first 12 halvings are exact, and doubling back
+returns exactly to the reset value. X halves `step` (zoom in) and B doubles
+it (zoom out). Halving rounds down and does nothing when `step` is 1.
+Doubling only happens while `step` is below 2^30 (4.0), so the last doubling
+can go past 4.0: from reset, the tenth B press reaches 327 x 2^22 (about
+5.11).
+
+A doubles the number of escape iterations per pixel, N, and Y halves it: 16
+after reset, within 1 to 1024. The `max_iter` register holds N - 1 (10
+bits). A does nothing once N is above 512, and Y does nothing when N is odd
+(N = 1, or an odd value written over SPI). A press counts when a button
+changes from released to pressed, so holding a button acts only once.
+Opposite directions, X and B, or A and Y pressed in the same report cancel
+out. Select switches between the Mandelbrot set and a Julia set (below), and
+L and R are ignored. Up, Down, A and Y act in the clock cycle the report is
+decoded, the other buttons one cycle later, so a diagonal press moves both
+axes by the step from before the report.
 
 ### Julia mode
 
@@ -62,39 +73,48 @@ last 12 bits before each latch pulse, which belong to controller 1; a second
 controller is ignored. A report of all ones means no controller is connected
 and reads as no buttons pressed.
 
-Pressing Start scans a frame of `width` x `height` pixels (registers set to
-800 and 480 at reset) row by row: x runs from cx - 400 * step to
+### Frame scan
+
+Start (or a `ctrl` write in SPI mode) scans a frame of `width` x `height`
+pixels row by row. With the reset size, x runs from cx - 400 * step to
 cx + 399 * step along a row, and y from cy - 240 * step for the first row to
-cy + 239 * step for the last. When the frame is finished, or a D-pad press
-moves the centre, or X/B/A/Y changes `step` or the iterations, the scan stops
-and waits for the next Start press. Start during a frame restarts it; Start
-and a D-pad, X/B or A/Y press in the same report render with the change. The
-left edge of each row is found without a multiplier by subtracting `step` from cx 400 times, which takes 402 cycles per
-row and overlaps the last pixel of the previous row.
+cy + 239 * step for the last. Row 0 therefore has the lowest imaginary part:
+a host that draws row 0 at the top shows the image upside down. When the
+frame is finished, or a view change stops it (a D-pad, X/B, A/Y or Select
+press, or an SPI write to registers 0 to 5, 8 or 9), the scan stops and
+waits for the next Start. Start during a frame restarts it, and Start in the same report as a
+change renders with the change. The left edge of each row is reached without
+a multiplier, by subtracting `step` from cx width/2 times: width/2 + 1 clock
+cycles (401 for width 800) after the previous row's last pixel. Before the
+first row, the bottom edge is reached the same way (height/2 + 1 cycles).
 
-The top 28 bits of each pixel coordinate (signed Q4.24) are evaluated by a
-sequential Mandelbrot core with a single radix-4 (Booth) shift-add multiplier
-that takes 30 clock cycles per iteration (two 28 x 28 multiplications of 15
-cycles each). The core reads the iteration count when it starts a pixel. It
-stops as soon as the point escapes: a pixel takes one load cycle plus 30
-cycles per iteration up to its escape (the new y is known half way through an
-iteration, the new x at its end), and points inside the set run all N
-iterations (30 * N + 1 cycles). Frame time therefore depends on the view: the
-reset 800 x 480 view (16% inside) takes about 1.3 s at 50 MHz with 16
-iterations, 5.6 s with 128 and 38 s with 1024, while a view that is mostly
-inside the set approaches the worst case of 3.7 s, 30 s and 3.9 minutes.
+The top 28 bits of each pixel coordinate (signed Q4.24, rounded toward minus
+infinity) are evaluated by a sequential core with a single radix-4 (Booth)
+shift-add multiplier. One iteration takes 30 clock cycles: two 28 x 28
+multiplications of 15 cycles each, 2x * y for the new y and
+(x + y) * (x - y) for the new x. The core stops as soon as the point
+escapes. The new y is known half way through an iteration and the new x at
+its end, so a pixel that escapes in iteration k takes 30 * (k - 1) + 15 or
+30 * k cycles, a pixel that stays bounded takes 30 * N, and the next pixel
+starts one cycle later. N is read throughout a pixel: if it changes, the
+pixel ends after the first iteration beyond the new limit.
 
-With 24 fraction bits, the pixel spacing at 4096x zoom (12 X presses) is
-still about 20 core LSBs, the same ratio as the reset view had with the
-earlier Q4.12 core, so frames stay clean to about 8192x and usable to about
-16384x. Beyond that, neighbouring pixels round to the same or unevenly spaced
-core coordinates and the image smears.
+Frame time therefore depends on the view. At 50 MHz the reset 800 x 480
+view (16 to 19 % inside the set) takes 1.3 s with 16 iterations, 5.6 s with
+128 and 38 s with 1024. A view that is entirely inside the set takes
+3.7 s, 30 s and 3.9 minutes. These times assume the SPI master reads the
+pixels as fast as they are made (see below).
+
+With 24 fraction bits, the pixel spacing at 4096x zoom (12 X presses,
+`step` = 327) is still about 20 core LSBs, so frames stay clean to about
+8192x and usable to about 16384x. Beyond that, neighbouring pixels round to
+the same or unevenly spaced core coordinates and the image smears.
 
 The pixels are only output through the SPI pixel stream (below), in both
-modes. Each pixel is
-16 bits: the escape iteration, or zero when the point remained bounded
-through all iterations. A low `rst_n` synchronously clears the coordinates,
-the scan, the core and the stream.
+modes. Each pixel is sent as 16 bits: the escape iteration (1 to 1024), or 0
+when the point stayed bounded through all N iterations. A low `rst_n`
+synchronously resets the registers to the values above and clears the scan,
+the core and the stream.
 
 ### Frame interrupt
 
@@ -130,23 +150,25 @@ only driven while CS_N is low. The shift registers are clocked by SCK itself,
 so the SPI clock does not depend on the system clock: the RP2040's fastest
 SPI master clock (62.5 MHz, half of the 125 MHz peripheral clock) works, and
 the register hand-over to the system clock only needs `clk` > SCK / 2
-(SCK up to 100 MHz with the 50 MHz clock). How fast the Tiny Tapeout I/O pads
-and multiplexer can run is a separate limit.
+(SCK up to 100 MHz with the 50 MHz clock). The simulations run SCK at 1,
+25 and 62.5 MHz. How fast the Tiny Tapeout I/O pads and multiplexer can run
+is a separate limit.
 
 CS_N must stay low for a whole transaction. A transaction starts with a
 command byte: bit 7 is 1 for a read and 0 for a write, bits 3:0 are the
 register address and bits 6:4 should be 0. A write follows with 4 data bytes
 per register; a read follows with one dummy byte and then 4 data bytes per
 register. Values are 32 bits, MSB first, and a transaction may continue with
-the next address after each 4 bytes (burst; after 15 it wraps to 0, and
-a stream read stays at 7). MISO sends 0 during the command
-and dummy bytes and during writes.
+the next address after each 4 bytes (burst; after 15 it wraps to 0). A burst
+that reaches address 7 stays there: a read burst continues as a stream read,
+and the rest of a write burst is ignored, so `jx` and `jy` need a write of
+their own. MISO sends 0 during the command and dummy bytes and during writes.
 
 | Address | Register | Description |
 |---------|----------|-------------|
-| 0 | `cx` | Frame centre, real part, signed Q4.28 |
-| 1 | `cy` | Frame centre, imaginary part, signed Q4.28 |
-| 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset). Writes are clamped to 1 .. 2^30: zero and negative values store 1, larger values store 2^30 |
+| 0 | `cx` | Frame centre, real part, signed Q4.28 (0 after reset) |
+| 1 | `cy` | Frame centre, imaginary part, signed Q4.28 (0 after reset) |
+| 2 | `step` | Distance between pixels, signed Q4.28 (0x00147000, about 0.00499, after reset). Writes are clamped to 1 .. 2^30: zero and negative values store 1, larger values store 2^30 |
 | 3 | `max_iter` | Escape iterations minus 1, bits 9:0: 0 to 1023 means 1 to 1024 iterations (15, i.e. 16 iterations, after reset). Every value is valid |
 | 4 | `width` | Frame width in pixels, bits 10:0, up to 2047 (800 after reset). Writing 0 stores 1 |
 | 5 | `height` | Frame height in pixels, bits 10:0, up to 2047 (480 after reset). Writing 0 stores 1 |
@@ -179,6 +201,12 @@ bytes). The master can either read fixed-size blocks and drop the 0xFFFF
 words, or read `ctrl` and then read exactly as many pixels as bits 10:8 say
 are ready.
 
+Each pixel takes 16 SCK periods on the stream, so a master that reads
+continuously at 62.5 MHz takes 3.9 million pixels per second. That is
+faster than the core produces them, except for Julia pixels that start
+outside the escape box (2 clock cycles each), where the frame waits for the
+reader.
+
 ## How to test
 
 ### Gamepad mode (`ui_in[7]` = 0)
@@ -186,13 +214,23 @@ are ready.
 Connect the Gamepad Pmod to the input Pmod header with a controller in port 1,
 and an SPI master to `uio[3:0]` to read the pixels (as in SPI mode below,
 but without writing any registers). After reset nothing is rendered. Press
-Start: the first pixel, at (-2.0, -1.2), is ready about 467 clock cycles
-later, and then a new pixel every 65 cycles while the master keeps reading
-the stream. Move the centre with the D-pad, zoom with X (in) and B (out),
-change the iterations with A (double) and Y (halve), and press Start again
-to render the new view. Press Select (and Start) to render the Julia set of
-the current centre, zoom out with B to see all of it, and press Select again
-to return to the Mandelbrot set.
+Start: the first pixel, at (-1.996, -1.198), is in the stream FIFO about
+690 clock cycles after the Pmod's latch pulse, and the next ones follow
+every 46 cycles at the start of the first row (later pixels take longer, up
+to 481 cycles for a point inside the set at 16 iterations) while the master
+keeps reading the stream. Move the centre with the D-pad, zoom with X (in)
+and B (out), change the iterations with A (double) and Y (halve), and press
+Start again to render the new view. Press Select (and Start) to render the
+Julia set of the current centre, zoom out with B to see all of it, and press
+Select again to return to the Mandelbrot set.
+
+Known limitation: if Start restarts a frame while the master is in the
+middle of a stream read, a pixel of the old frame that was already on its
+way out can still arrive after the restart, and `FRAME_IRQ_N` stays low
+across a restart. In gamepad mode, end the stream read (raise CS_N) before
+pressing Start, or discard the first pixel after a restart. SPI mode is not
+affected, because the `ctrl` write that starts a frame is its own
+transaction.
 
 ### SPI mode (`ui_in[7]` = 1)
 
@@ -232,7 +270,8 @@ pixels = []
 while len(pixels) < 320 * 240:
     pixels += read_stream(128)
 
-# The Julia set of c = -0.8 + 0.156i in the same view.
+# The Julia set of c = -0.8 + 0.156i in the same view. jx and jy (8, 9)
+# need their own write: a burst from 0 stops at address 7.
 write(8, q4_28(-0.8), q4_28(0.156))
 write(6, 3)                             # Start, Julia.
 ```

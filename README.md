@@ -11,7 +11,7 @@ The full datasheet, with register details, timing and test procedures, is in [do
 
 - **Mandelbrot and Julia sets.** Both iterate z → z² + c. Select (or `ctrl` bit 1) switches modes, and entering Julia mode takes the current view centre as the Julia constant.
 - **Gamepad navigation.** The D-pad pans by one pixel per press, X/B zoom in/out (step halved/doubled), A/Y double/halve the iteration count, and Start renders.
-- **SPI control and pixel stream.** Mode 0 or 3, clocked by SCK itself, tested up to 100 MHz SCK. There are 16 register addresses: view centre, step, iterations, frame size, control/status, Julia constant, and a 16-bit pixel stream behind a 4-entry FIFO. If the reader is slow, the frame pauses instead of dropping pixels.
+- **SPI control and pixel stream.** Mode 0 or 3, clocked by SCK itself: the hand-over to the 50 MHz clock allows SCK up to 100 MHz, and the simulations run it at up to 62.5 MHz (the RP2040's fastest). There are 16 register addresses: view centre, step, iterations, frame size, control/status, Julia constant, and a 16-bit pixel stream behind a 4-entry FIFO. If the reader is slow, the frame pauses instead of dropping pixels.
 - **Configurable frame.** Up to 2047 x 2047 pixels (800 x 480 after reset) and 1 to 1024 iterations (16 after reset; the `max_iter` register holds iterations minus 1).
 - **Fixed-point arithmetic.** View coordinates are signed Q4.28 and the core computes in Q4.24, so frames stay clean to about 8192x zoom.
 - **Small sequential core.** A single radix-4 Booth shift-add multiplier takes 30 cycles per iteration and stops as soon as a point escapes. The reset view at 16 iterations takes about 1.3 s per 800 x 480 frame.
@@ -70,16 +70,16 @@ See [docs/info.md](docs/info.md#spi-mode) for the full register map, the stream 
 
 ## Testing
 
-The tests check the design against `test/mandel_model.py`, a bit-exact Python model of the arithmetic, frame scan, register rules and pixel timing.
+The tests check the design against `test/mandel_model.py`, a bit-exact Python model of the arithmetic, frame scan, register rules and pixel timing. Eleven chip-level tests follow how the chip is used: registers, SPI edge cases, the gamepad, small frames checked clock by clock, and full-size frames.
 
 ```sh
 cd test
-make -B                     # SPI, gamepad and small-view tests (Icarus + cocotb), as in CI
-make -B COCOTB_TEST_MODULES=test_2_gamepad
-make full_views             # 800x480 and 1920x1080 frames on Verilator (needs numpy, matplotlib)
+make                                      # SPI unit tests + chip tests 1-10 (Icarus + cocotb, about 25 s), as in CI
+make TB=chip COCOTB_TEST_FILTER=test_06   # one chip test
+make streams                              # test 11: full-size 800x480 and 1920x1080 frames (Verilator, about 3 min; needs numpy, matplotlib)
 ```
 
-See [test/README.md](test/README.md) for what each test covers, gate-level simulation and the frame viewer.
+See [test/README.md](test/README.md) for what each test covers, gate-level simulation, waveforms and the frame viewer.
 
 ## Local hardening reports
 
