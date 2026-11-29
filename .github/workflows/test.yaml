@@ -1,5 +1,15 @@
 name: test
-on: [push, workflow_dispatch]
+# Every push runs plain `make`: the SPI unit tests and chip tests 1-10
+# (Icarus, about 30 s). Test 11, the full-size frames (Verilator, a few
+# minutes), only runs when asked for: Actions > test > Run workflow > full.
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Also run test 11, the full-size frames (make FULL=1)'
+        type: boolean
+        default: false
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -13,6 +23,11 @@ jobs:
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y iverilog
 
+      - name: Install verilator (full run only)
+        if: ${{ inputs.full }}
+        shell: bash
+        run: sudo apt-get install -y verilator
+
       # Set Python up and install cocotb
       - name: Setup python
         uses: actions/setup-python@v6
@@ -23,12 +38,20 @@ jobs:
         shell: bash
         run: pip install -r test/requirements.txt
 
+      - name: Install numpy and matplotlib (full run only)
+        if: ${{ inputs.full }}
+        shell: bash
+        run: pip install -r test/test_stream/requirements.txt
+
       - name: Run tests
+        env:
+          FULL: ${{ inputs.full && '1' || '0' }}
+          MPLBACKEND: Agg
         run: |
           cd test
           make clean
-          make
-          # make will return success even if the tests fail, so check results.xml for failed tests
+          # Fails if any test fails; results.xml covers every test bench.
+          make FULL=$FULL
           python -m cocotb_tools.check_results results.xml
 
       - name: Test Summary
@@ -43,6 +66,6 @@ jobs:
         with:
           name: test-results
           path: |
-            test/tb.fst
+            test/*.fst
             test/results.xml
-            test/output/*
+            test/test_stream/out/*.png

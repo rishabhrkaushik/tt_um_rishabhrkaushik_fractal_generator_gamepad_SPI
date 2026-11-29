@@ -1,0 +1,27 @@
+divider_add Clock_reset_mode
+variable_add tb.clk
+variable_add tb.rst_n
+variable_add tb.user_project.spi_mode
+divider_add SPI_pins
+variable_add tb.user_project.spi.cs_n
+variable_add tb.user_project.spi.sck
+variable_add tb.user_project.spi.mosi
+variable_add tb.user_project.spi.miso
+variable_add tb.uio_oe
+divider_add SCK_side_spi_slave
+variable_add tb.user_project.spi.bit_cnt
+variable_add tb.user_project.spi.byte_end
+variable_add tb.user_project.spi.addr
+variable_add tb.user_project.spi.tx
+variable_add tb.user_project.spi.req_toggle
+variable_add tb.user_project.spi.req_write
+variable_add tb.user_project.spi.req_addr
+divider_add Crossing_into_clk
+variable_add tb.user_project.req_sync
+variable_add tb.user_project.spi_req
+divider_add clk_side
+variable_add tb.user_project.spi_rd_data
+variable_add tb.user_project.width
+divider_add Outputs
+variable_add tb.uo_out
+zoom_fit

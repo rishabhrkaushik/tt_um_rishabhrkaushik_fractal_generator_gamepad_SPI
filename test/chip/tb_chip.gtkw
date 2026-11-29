@@ -1,0 +1,124 @@
+[*] GTKWave save file for the chip tests 1-10 (RTL; wiki: Simulation Testing).
+[*] From test/:  gtkwave tb.fst chip/tb_chip.gtkw
+[timestart] 0
+[size] 1800 1000
+[pos] -1 -1
+[treeopen] tb.
+[treeopen] tb.user_project.
+[sst_width] 250
+[signals_width] 320
+[sst_expanded] 1
+[sst_vpaned_height] 300
+@200
+-1 Where we are
+@24
+tb.clock_count[63:0]
+@28
+tb.clk
+tb.rst_n
+tb.user_project.spi_mode
+@200
+-2 SPI pins
+@28
+tb.user_project.spi.cs_n
+tb.user_project.spi.sck
+tb.user_project.spi.mosi
+tb.user_project.spi.miso
+@200
+-3 SPI to clk handoff
+@28
+tb.user_project.spi.req_toggle
+tb.user_project.spi.req_write
+@24
+tb.user_project.spi.req_addr[3:0]
+@28
+tb.user_project.req_sync[2:0]
+tb.user_project.spi_req
+@22
+tb.user_project.spi.wr_data[31:0]
+tb.user_project.spi_rd_data[31:0]
+@200
+-4 Gamepad pins and receiver
+@28
+tb.user_project.gamepad.pmod_latch
+tb.user_project.gamepad.pmod_clk
+tb.user_project.gamepad.pmod_data
+@22
+tb.user_project.gamepad.shift_reg[11:0]
+tb.user_project.gamepad.data_reg[11:0]
+@28
+tb.user_project.gamepad.is_present
+@200
+-5 Decoded buttons
+@28
+tb.user_project.pad_up
+tb.user_project.pad_down
+tb.user_project.pad_left
+tb.user_project.pad_right
+tb.user_project.pad_x
+tb.user_project.pad_b
+tb.user_project.pad_a
+tb.user_project.pad_y
+tb.user_project.pad_select
+tb.user_project.pad_start
+tb.pad_l
+tb.pad_r
+@200
+-6 Registers
+@22
+tb.user_project.cx_q4_28[31:0]
+tb.user_project.cy_q4_28[31:0]
+tb.user_project.step[31:0]
+@24
+tb.user_project.max_iter[9:0]
+tb.user_project.width[10:0]
+tb.user_project.height[10:0]
+@28
+tb.user_project.julia
+@22
+tb.user_project.jx[27:0]
+tb.user_project.jy[27:0]
+@200
+-7 Frame scan
+@28
+tb.user_project.frame_start
+tb.user_project.frame_stop
+@24
+tb.user_project.state[1:0]
+tb.user_project.x_cnt[10:0]
+tb.user_project.y_cnt[10:0]
+@22
+tb.user_project.px_q4_28[31:0]
+tb.user_project.py_q4_28[31:0]
+@200
+-8 Core
+@28
+tb.user_project.core_start
+tb.user_project.core.busy
+tb.user_project.core.last
+tb.user_project.core.done
+@24
+tb.user_project.core.iteration_count[10:0]
+@28
+tb.user_project.core.escaped
+tb.user_project.drop_pixel
+@200
+-9 FIFO and stream
+@24
+tb.user_project.fifo_count[2:0]
+@28
+tb.user_project.fifo_push
+tb.user_project.fifo_pop
+tb.user_project.fifo_room
+tb.user_project.taken
+tb.user_project.rd_valid
+tb.user_project.busy
+@200
+-10 Outputs
+@28
+tb.user_project.frame_irq_n
+@22
+tb.uo_out[7:0]
+tb.uio_oe[7:0]
+[pattern_trace] 1
+[pattern_trace] 0

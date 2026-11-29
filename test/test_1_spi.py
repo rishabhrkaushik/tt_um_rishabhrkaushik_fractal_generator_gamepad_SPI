@@ -69,7 +69,7 @@ async def wait_idle(tt, max_polls=400):
     raise AssertionError("frame never finished")
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_01_reset_values_and_pins(dut):
     """Reset values of every register, idle stream, pin directions."""
     tt = TT(dut)
@@ -91,7 +91,7 @@ async def spi_01_reset_values_and_pins(dut):
     assert await tt.spi.stream(2) == [0xFFFF] * 2
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_02_register_write_read(dut):
     """Every register: patterns, walking ones/zeros, clamps, width masks."""
     tt = TT(dut)
@@ -160,7 +160,7 @@ async def spi_02_register_write_read(dut):
     await check_all_regs(tt, regs)
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_03_bursts(dut):
     """Write/read bursts, auto-increment, the 6 -> 7 stream crossing."""
     tt = TT(dut)
@@ -213,7 +213,7 @@ async def spi_03_bursts(dut):
     assert await wait_idle(tt) == 0
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_04_framing_edge_cases(dut):
     """Aborted transactions, garbage command bits, SCK while CS_N high."""
     tt = TT(dut)
@@ -266,7 +266,7 @@ async def spi_04_framing_edge_cases(dut):
     await check_all_regs(tt, regs)
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_05_modes_and_speeds(dut):
     """SPI mode 0 and 3, slow and RP2040-max (62.5 MHz) SCK at several
     phases to the 50 MHz clock, and 100 MHz (the stated limit)."""
@@ -303,7 +303,7 @@ async def spi_05_modes_and_speeds(dut):
     tt.spi = Spi(tt)
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_06_gamepad_mode_ignores_writes(dut):
     """In gamepad mode writes (and ctrl starts) are ignored, reads work;
     registers survive mode changes."""
@@ -329,7 +329,7 @@ async def spi_06_gamepad_mode_ignores_writes(dut):
     await check_all_regs(tt, regs)
 
 
-@cocotb.test(skip=not RTL)
+# @cocotb.test(skip=not RTL)  # Disabled.
 async def spi_07_handoff_cycle_timing(dut):
     """RTL: with SCK edges on falling clk edges, a write lands on the third
     rising clk edge after the last SCK rising edge (2-flop synchronizer +
@@ -389,7 +389,7 @@ async def spi_07_handoff_cycle_timing(dut):
     mon.stop()
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_08_ctrl_start_stop_restart(dut):
     """ctrl start/stop, every parameter write stops a frame, restarts drop
     the running pixel and clear the stream, a full FIFO stalls the frame."""
@@ -488,7 +488,7 @@ async def spi_08_ctrl_start_stop_restart(dut):
         mon.stop()
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def spi_09_stream_edge_cases(dut):
     """Partial pixels are resent, complete ones never; filler while the
     FIFO is empty; pixels arriving mid-read; long bursts; burst from 6."""

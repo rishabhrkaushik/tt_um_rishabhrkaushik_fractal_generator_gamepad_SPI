@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Test 4: full-size views recorded from the SPI pixel stream.
+"""Test 11: multiple interesting full streams (full-size views recorded
+from the SPI pixel stream).
 
 Each job is one Verilator simulation of tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI driven only through
 its pins (harness.cpp): gamepad presses for pans/zooms/iteration changes,
@@ -24,18 +25,21 @@ size (out/mandelbrot_frames.npz for 800x480, out/mandelbrot_frames_1920x1080
 .npz; Julia frames are in the same files, labelled with their constant), and
 view_frames.py --save writes out/frame_N.png for all of them.
 
-Jobs run in parallel, longest first; the whole set (~40 G cycles at ~11 M
+By default only the CURATED jobs run (10 frames, ~4 G cycles, about 2 min
+of wall time on an 8+ core machine); --all runs every job. Jobs run in
+parallel, longest first; the whole set (~40 G cycles at ~11 M
 cycles/s per job) takes ~18 min of wall time on an 8+ core machine, most of
 it the seahorse 16x N=1024 frame (10 G cycles: 84% of its pixels are inside
 the set and run all 1024 iterations). With early exit a pixel takes 30
 cycles per iteration up to its escape, so frame time depends on the image;
 --list shows the model's cycles per job. Run from test/:
 
-    python test_stream/test_stream.py                 # all jobs (make full_views)
+    python test_stream/test_stream.py                 # curated jobs (make streams)
+    python test_stream/test_stream.py --all           # every job (~18 min)
     python test_stream/test_stream.py --list
     python test_stream/test_stream.py --only seahorse --jobs 4
     python test_stream/view_frames.py test_stream/out/mandelbrot_frames.npz
-    pytest test_stream/test_stream.py                 # same as no arguments
+    pytest test_stream/test_stream.py                 # curated, as make FULL=1
 
 Set STREAM_DIR to write somewhere else than test_stream/out. Needs
 verilator (any 5.x), numpy and matplotlib (see requirements.txt).
@@ -62,7 +66,9 @@ from mandel_model import (CTRL_JULIA, CTRL_START, PAD_BITS,  # noqa: E402
 SRC = os.path.join(TEST, "..", "src")
 SOURCES = ["tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v", "mandelbrot_core.v", "gamepad_pmod.v",
            "spi_slave.v"]
-BUILD = os.path.join(HERE, "build")
+# Own subdirectory: build/ itself may hold objects of an older top module
+# (and the mount may be case-insensitive, so avoid names like Vharness).
+BUILD = os.path.join(HERE, "build", "obj_test11")
 OUT = os.environ.get("STREAM_DIR", os.path.join(HERE, "out"))
 VIEWER = os.path.join(HERE, "view_frames.py")
 # The stream is timed from the end of the start command (an SPI write or
@@ -189,6 +195,7 @@ class Script:
         the start is a ctrl write, which keeps the current fractal."""
         r = self.regs.copy()
         self.lines += [f"r {a}" for a in READ_REGS]
+        self.lines.append(f"mark {name}")  # Cycle of the start command.
         if self.spi_mode:
             ctrl = CTRL_START | (CTRL_JULIA if r.julia else 0)
             self.lines.append(f"w {REG_CTRL} {ctrl:08x}")
@@ -388,6 +395,8 @@ def check_job(name, script, out_lines, log):
     reads = [line.split() for line in out_lines if line.startswith("r ")]
     streams = [int(line.split()[2]) for line in out_lines
                if line.startswith("stream ")]
+    marks = {line.split()[1]: int(line.split()[2]) for line in out_lines
+             if line.startswith("mark ")}
     errors = []
     results = []
     per_shot = len(READ_REGS) + 1  # Registers before, status after.
@@ -421,7 +430,8 @@ def check_job(name, script, out_lines, log):
             errors.append(f"{shot}: stream took {streams[i]} cycles, frame "
                           f"model {fc} (+ up to {deficit} read deficit)")
         results.append((shot, label, r, px, not len(bad)))
-        log(f"  [{name}] {shot}: {r.width}x{r.height} N={r.max_iter + 1}"
+        log(f"  [{name}] {shot}: starts at cycle {marks.get(shot)}, "
+            f"{r.width}x{r.height} N={r.max_iter + 1}"
             f"{' Julia' if r.julia else ''} "
             f"{'pixels ok' if not len(bad) else 'PIXELS DIFFER'}, "
             f"{fc / 1e6:.0f} M cycles, {100 * float((px == 0).mean()):.0f}% "
@@ -471,9 +481,20 @@ def save_pngs(paths, log):
         n += count
 
 
+# Test 11's default set: the reset view and more iterations, gamepad
+# navigation, a mini Mandelbrot, a 1024x deep zoom, Full HD, and four
+# Julia sets. Longest job ~1.3 G cycles (~2 min). --all adds the rest
+# (deeper zooms, N=1024, gamepad Select into Julia mode, ...).
+CURATED = ["default", "default_n64", "seahorse_pad", "mini_brot",
+           "spiral_1024x_n512", "fullhd_default", "julia_rabbit",
+           "julia_dendrite", "julia_spiral", "julia_siegel"]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--only", help="run jobs whose name contains this")
+    ap.add_argument("--all", action="store_true",
+                    help="every job, not only the CURATED ones")
     ap.add_argument("--jobs", type=int,
                     default=max(1, min(14, (os.cpu_count() or 2) // 2)))
     ap.add_argument("--list", action="store_true")
@@ -481,7 +502,9 @@ def main(argv=None):
                     help="only save the .npz files (no view_frames.py)")
     args = ap.parse_args(argv)
 
-    todo = [(n, s) for n, s in jobs() if not args.only or args.only in n]
+    todo = [(n, s) for n, s in jobs()
+            if (args.all or args.only or n in CURATED)
+            and (not args.only or args.only in n)]
     todo.sort(key=lambda js: -js[1].cycles())  # Longest first.
     if args.list:
         for n, s in todo:
@@ -524,8 +547,10 @@ def main(argv=None):
     return 1 if errors else 0
 
 
-def test_full_views():
-    assert main([]) == 0
+def test_11_full_streams():
+    """Test 11 (make FULL=1 / make streams): the CURATED frames, or
+    what STREAM_ARGS asks for (e.g. STREAM_ARGS=--all)."""
+    assert main(os.environ.get("STREAM_ARGS", "").split()) == 0
 
 
 if __name__ == "__main__":

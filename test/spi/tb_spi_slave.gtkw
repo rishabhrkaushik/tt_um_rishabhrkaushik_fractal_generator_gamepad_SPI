@@ -1,0 +1,73 @@
+[*] GTKWave save file for the SPI slave unit test bench (README.md, "Reading
+[*] the waveform"). From test/:  gtkwave tb_spi_slave.fst spi/tb_spi_slave.gtkw
+[timestart] 0
+[size] 1600 900
+[pos] -1 -1
+[treeopen] tb_spi_slave.
+[treeopen] tb_spi_slave.dut.
+[sst_width] 250
+[signals_width] 260
+[sst_expanded] 1
+[sst_vpaned_height] 250
+@200
+-SPI pins
+@28
+tb_spi_slave.cs_n
+tb_spi_slave.sck
+tb_spi_slave.mosi
+tb_spi_slave.miso
+@200
+-Where in the transaction
+@24
+tb_spi_slave.rise_no[15:0]
+tb_spi_slave.dut.bit_cnt[2:0]
+@28
+tb_spi_slave.dut.byte_end
+tb_spi_slave.dut.in_cmd
+@24
+tb_spi_slave.dut.byte_idx[1:0]
+@200
+-Receive (MOSI)
+@22
+tb_spi_slave.dut.rx[6:0]
+tb_spi_slave.dut.rx_byte[7:0]
+@200
+-Command
+@28
+tb_spi_slave.dut.is_read
+@24
+tb_spi_slave.dut.addr[3:0]
+@28
+tb_spi_slave.dut.stream
+tb_spi_slave.dut.reg_done
+@200
+-Transmit (MISO)
+@22
+tb_spi_slave.dut.rd_byte[7:0]
+tb_spi_slave.dut.tx[7:0]
+@28
+tb_spi_slave.dut.miso_q
+tb_spi_slave.dut.sending_stream
+@200
+-Requests to the clk domain
+@28
+tb_spi_slave.req_toggle
+tb_spi_slave.req_write
+@24
+tb_spi_slave.req_addr[3:0]
+@28
+tb_spi_slave.req_take
+tb_spi_slave.req_pop
+@22
+tb_spi_slave.wr_data[31:0]
+@200
+-From the clk domain
+@22
+tb_spi_slave.rd_data[31:0]
+@200
+-Resets
+@28
+tb_spi_slave.rst_n
+tb_spi_slave.dut.frame_rst
+[pattern_trace] 1
+[pattern_trace] 0

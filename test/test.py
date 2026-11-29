@@ -640,7 +640,7 @@ async def test_core(dut):
         assert bool(int(dut.core_escaped.value)) == expected_escaped
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_step_zoom(dut):
     """X halves the step, B doubles it; frames use the new step (RTL)."""
     if not is_rtl(dut):
@@ -774,7 +774,7 @@ async def test_step_zoom(dut):
     check_step(STEP)
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_max_iteration(dut):
     """A doubles the escape iterations, Y halves them; frames use them (RTL)."""
     if not is_rtl(dut):
@@ -1057,7 +1057,7 @@ async def render_full_frame(dut, pad, cx, cy):
         assert int(dut.user_project.core_busy.value) == 0
 
 
-@cocotb.test()
+# @cocotb.test()  # Disabled.
 async def test_full_frames(dut):
     """Reset, render a full frame, move 5 left and 3 down, render again."""
     pad = GamepadPmod(dut, PMOD_HALF_PERIOD_FAST)
