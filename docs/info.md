@@ -22,7 +22,8 @@ neighbouring pixels, so one press moves the image by one pixel. X halves `step`
 (zoom in) and B doubles it (zoom out); halving rounds down, and a press that
 would take `step` below 1 or above 2^30 does nothing. A doubles the number of
 escape iterations per pixel and Y halves it, from 16 after reset, within 1 to
-32768 (`max_iter` is a 16-bit register). A press is counted when a button changes from released to pressed, so
+1024 (`max_iter` is a 10-bit register that holds the number of
+iterations minus 1). A press is counted when a button changes from released to pressed, so
 holding a button acts only once. Opposite directions, X and B, or A and Y
 pressed in the same report cancel out, Select switches between the
 Mandelbrot set and a Julia set (below), and L and R are ignored.
@@ -146,9 +147,9 @@ and dummy bytes and during writes.
 | 0 | `cx` | Frame centre, real part, signed Q4.28 |
 | 1 | `cy` | Frame centre, imaginary part, signed Q4.28 |
 | 2 | `step` | Distance between pixels, signed Q4.28 (1342177 after reset). Writes are clamped to 1 .. 2^30: zero and negative values store 1, larger values store 2^30 |
-| 3 | `max_iter` | Escape iterations, bits 15:0 (16 after reset). Writing 0 stores 1 and 0xFFFF stores 0xFFFE |
-| 4 | `width` | Frame width in pixels, bits 9:0 (800 after reset). Writing 0 stores 1 |
-| 5 | `height` | Frame height in pixels, bits 8:0 (480 after reset). Writing 0 stores 1 |
+| 3 | `max_iter` | Escape iterations minus 1, bits 9:0: 0 to 1023 means 1 to 1024 iterations (15, i.e. 16 iterations, after reset). Every value is valid |
+| 4 | `width` | Frame width in pixels, bits 10:0, up to 2047 (800 after reset). Writing 0 stores 1 |
+| 5 | `height` | Frame height in pixels, bits 10:0, up to 2047 (480 after reset). Writing 0 stores 1 |
 | 6 | `ctrl` | Write bit 0: 1 starts a frame, 0 stops it; bit 1 selects the fractal, 0 Mandelbrot, 1 Julia (every `ctrl` write sets it). Read: bit 0 busy, bit 1 SPI mode, bit 2 Julia, bits 10:8 pixels waiting in the stream FIFO (0 to 4) |
 | 7 | `stream` | Read only: pixel stream |
 | 8 | `jx` | Julia constant, real part, signed Q4.28 (0 after reset). Bits 3:0 are not stored and read as 0 |
@@ -167,7 +168,7 @@ stop the running pixel still finishes and is streamed.
 Reading address 7 (command `0x87`, then the dummy byte) returns two bytes
 per pixel (16 bits, MSB first), in scan order, for as long as CS_N stays low.
 Each pixel is the escape iteration, or 0 for a pixel that stayed bounded.
-0xFFFF means no pixel was ready yet; since `max_iter` is at most 0xFFFE it
+0xFFFF means no pixel was ready yet; since a pixel is at most 1024 it
 is never a pixel value, and the next two bytes try again. Finished pixels
 wait in a 4-entry FIFO. A new pixel only starts when there is room for its
 result, so a slow reader (or none) pauses the frame instead of losing
@@ -175,7 +176,7 @@ pixels. A pixel only leaves the FIFO once both of its bytes have been sent;
 one that was being sent when CS_N went high is sent again, from its high
 byte, by the next stream read, so read whole pixels (an even number of
 bytes). The master can either read fixed-size blocks and drop the 0xFFFF
-words, or read `ctrl` and then read exactly as many pixels as bits 11:8 say
+words, or read `ctrl` and then read exactly as many pixels as bits 10:8 say
 are ready.
 
 ## How to test
@@ -223,8 +224,9 @@ def read_stream(n):
 def q4_28(x):
     return round(x * (1 << 28)) & 0xFFFFFFFF
 
-# 320 x 240 pixels centred on -0.5 + 0i, step 0.01, 64 iterations, then start.
-write(0, q4_28(-0.5), 0, q4_28(0.01), 64, 320, 240)
+# 320 x 240 pixels centred on -0.5 + 0i, step 0.01, 64 iterations
+# (max_iter = 63), then start.
+write(0, q4_28(-0.5), 0, q4_28(0.01), 63, 320, 240)
 write(6, 1)
 pixels = []
 while len(pixels) < 320 * 240:

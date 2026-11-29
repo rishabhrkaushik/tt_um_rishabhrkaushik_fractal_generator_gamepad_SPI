@@ -1,59 +1,97 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+# Fractal Generator with Gamepad and SPI
 
-- [Read the documentation for project](docs/info.md)
+A [Tiny Tapeout](https://tinytapeout.com) design (2x2 tiles, 50 MHz) that renders the Mandelbrot set or a Julia set, one escape-iteration count per pixel. You can explore the plane with an SNES-style controller on the Gamepad Pmod, or control everything over SPI. Pixels are always read out over SPI. The onboard microcontroller can stream the pixels over USB to a Python script or web ui to draw out the graphics on screen. 
 
-## What is Tiny Tapeout?
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+The full datasheet, with register details, timing and test procedures, is in [docs/info.md](docs/info.md).
 
-To learn more and get started, visit https://tinytapeout.com.
+## Features
 
-## Set up your Verilog project
+- **Mandelbrot and Julia sets.** Both iterate z → z² + c. Select (or `ctrl` bit 1) switches modes, and entering Julia mode takes the current view centre as the Julia constant.
+- **Gamepad navigation.** The D-pad pans by one pixel per press, X/B zoom in/out (step halved/doubled), A/Y double/halve the iteration count, and Start renders.
+- **SPI control and pixel stream.** Mode 0 or 3, clocked by SCK itself, tested up to 100 MHz SCK. There are 16 register addresses: view centre, step, iterations, frame size, control/status, Julia constant, and a 16-bit pixel stream behind a 4-entry FIFO. If the reader is slow, the frame pauses instead of dropping pixels.
+- **Configurable frame.** Up to 2047 x 2047 pixels (800 x 480 after reset) and 1 to 1024 iterations (16 after reset; the `max_iter` register holds iterations minus 1).
+- **Fixed-point arithmetic.** View coordinates are signed Q4.28 and the core computes in Q4.24, so frames stay clean to about 8192x zoom.
+- **Small sequential core.** A single radix-4 Booth shift-add multiplier takes 30 cycles per iteration and stops as soon as a point escapes. The reset view at 16 iterations takes about 1.3 s per 800 x 480 frame.
+- **Frame interrupt.** `FRAME_IRQ_N` goes low when a frame starts and rises once its last pixel has been read.
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+## Pinout
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+| Pin | Name | Function |
+|-----|------|----------|
+| `ui[4]` | GAMEPAD_LATCH | Gamepad Pmod latch |
+| `ui[5]` | GAMEPAD_CLK | Gamepad Pmod clock |
+| `ui[6]` | GAMEPAD_DATA | Gamepad Pmod data |
+| `ui[7]` | SPI_MODE | 0: gamepad controls the view, 1: SPI controls the view |
+| `uo[0]` | FRAME_IRQ_N | Active-low frame interrupt |
+| `uio[0]` | SPI_CS_N | SPI chip select (input) |
+| `uio[1]` | SPI_MOSI | SPI data in |
+| `uio[2]` | SPI_MISO | SPI data out (driven only while CS_N is low) |
+| `uio[3]` | SPI_SCK | SPI clock |
+
+All other pins are unused.
+
+## Quick start (SPI, MicroPython on an RP2040)
+
+```python
+from machine import SPI, Pin
+spi = SPI(0, baudrate=62_500_000, polarity=0, phase=0)
+cs = Pin(17, Pin.OUT, value=1)
+
+def write(addr, *values):
+    cs(0)
+    spi.write(bytes([addr]) + b"".join(v.to_bytes(4, "big") for v in values))
+    cs(1)
+
+def q4_28(x):
+    return round(x * (1 << 28)) & 0xFFFFFFFF
+
+# 320 x 240 view centred on -0.5 + 0i, step 0.01, 64 iterations (max_iter = 63), then start.
+write(0, q4_28(-0.5), 0, q4_28(0.01), 63, 320, 240)
+write(6, 1)
+# Read pixels with command 0x87 + one dummy byte; drop 0xFFFF ("not ready") words.
+```
+
+See [docs/info.md](docs/info.md#spi-mode) for the full register map, the stream protocol and a complete example.
+
+## Repository layout
+
+| Path | Contents |
+|------|----------|
+| [src/tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v](src/tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v) | Top level: view registers, frame scan, stream FIFO, frame interrupt |
+| [src/mandelbrot_core.v](src/mandelbrot_core.v) | Sequential Mandelbrot/Julia iteration core with radix-4 Booth multiplier |
+| [src/gamepad_pmod.v](src/gamepad_pmod.v) | Gamepad Pmod serial receiver |
+| [src/spi_slave.v](src/spi_slave.v) | SCK-clocked SPI slave and register interface |
+| [test/](test/) | cocotb tests, bit-exact Python model and full-frame Verilator harness |
+| [tools/](tools/) | Local hardening script and build report generator |
+| [docs/info.md](docs/info.md) | Project datasheet |
+
+## Testing
+
+The tests check the design against `test/mandel_model.py`, a bit-exact Python model of the arithmetic, frame scan, register rules and pixel timing.
+
+```sh
+cd test
+make -B                     # SPI, gamepad and small-view tests (Icarus + cocotb), as in CI
+make -B COCOTB_TEST_MODULES=test_2_gamepad
+make full_views             # 800x480 and 1920x1080 frames on Verilator (needs numpy, matplotlib)
+```
+
+See [test/README.md](test/README.md) for what each test covers, gate-level simulation and the frame viewer.
 
 ## Local hardening reports
 
-Run `./tools/harden.sh --comment "description of this build"` to harden locally and
-record an optional build comment. Set `PDK` to select a technology; it defaults
-to `sky130A`. The flow requires the Tiny Tapeout tools, LibreLane, Docker, and
-the selected PDK.
+Run `./tools/harden.sh --comment "description of this build"` to harden locally and record an optional build comment. Set `PDK` to select a technology; it defaults to `sky130A`. The flow requires the Tiny Tapeout tools, LibreLane, Docker, and the selected PDK.
 
-Each run appends a row to `logs/build_logs.md` and writes a separate UTC
-timestamped log containing the commit ID. The summary includes the target tile
-count, standard-cell instance area and its percentage of core area, cell counts
-by category, and diagnostics. Diagnostic counts are unique captured messages,
-not necessarily the total number of individual violations (a message can
-summarize many warnings).
-Area and cell counts may be unavailable if a build fails. A successful build
-means the hardening command completed successfully; warnings and reporting
-errors are shown separately. Running hardening replaces `runs/wokwi`.
+Each run appends a row to [logs/build_logs.md](logs/build_logs.md) and writes a separate UTC-timestamped log that contains the commit ID. The summary includes the target tile count, the standard-cell instance area and its percentage of core area, cell counts by category, and diagnostics. Diagnostic counts are unique captured messages, not necessarily the total number of individual violations, because one message can summarize many warnings. Area and cell counts may be missing if a build fails. A successful build means the hardening command completed; warnings and reporting errors are listed separately. Running hardening replaces `runs/wokwi`.
 
-## Enable GitHub actions to build the results page
+## About Tiny Tapeout
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
-
-## Resources
+Tiny Tapeout is an educational project that makes it easier and cheaper than ever to get digital and analog designs manufactured on a real chip. The GitHub actions in this repository build the ASIC files with [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/), run the tests and publish the docs. If the Pages step fails, see [enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part).
 
 - [FAQ](https://tinytapeout.com/faq/)
 - [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
 - [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
-
-## What next?
-
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+- [Join the community](https://tinytapeout.com/discord)

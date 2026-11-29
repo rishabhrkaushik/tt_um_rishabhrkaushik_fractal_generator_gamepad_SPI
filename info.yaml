@@ -1,9 +1,9 @@
 # Tiny Tapeout project information
 project:
-  title:        "Placeholder"      # Project title
+  title:        "Fractal Generator with Gamepad and SPI"      # Project title
   author:       "Rishabh Kaushik"      # Your name
   discord:      "rishabhrkaushik"      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Placeholder Description"      # One line description of what your project does
+  description:  "Generates fractal images using a gamepad for input and communicates via SPI."      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
 
