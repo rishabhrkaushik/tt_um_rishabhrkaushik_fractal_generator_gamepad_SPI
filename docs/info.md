@@ -16,10 +16,15 @@ SNES-style controller on the Tiny Tapeout Gamepad Pmod (`ui_in[6:4]`), or
 an SPI master on `uio[3:0]`. In both modes the pixels are read out over SPI.
 
 The frame centre c = cx + cy*i is held as two signed Q4.28 values and
-starts at 0 + 0i after reset. Each press of Up or Down adds or subtracts
-`step` from cy; each press of Right or Left does the same for cx. `step` is
-also the distance between neighbouring pixels, so one press moves the image
-by one pixel. After reset `step` is 0x00147000 (327 x 2^12, about 0.00499):
+starts at 0 + 0i after reset. `step` is the distance between neighbouring
+pixels. The D-pad pans the view by about an eighth of the frame: each press
+of Up or Down adds or subtracts `step` from cy height/8 times, and each
+press of Right or Left does the same for cx width/8 times (the size shifted
+right by 3 bits, and at least once, so frames narrower than 16 pixels pan
+by one pixel). With the reset size a press pans 100 pixels sideways or 60
+pixels up or down. The additions run one per clock cycle on the adder the
+frame scan uses, so the pan needs no multiplier and is always a whole number
+of pixels. After reset `step` is 0x00147000 (327 x 2^12, about 0.00499):
 0.005 rounded down to a multiple of 2^12, so that the 800 x 480 frame lies
 within +/-2 by +/-1.2, the first 12 halvings are exact, and doubling back
 returns exactly to the reset value. X halves `step` (zoom in) and B doubles
@@ -35,9 +40,20 @@ bits). A does nothing once N is above 512, and Y does nothing when N is odd
 changes from released to pressed, so holding a button acts only once.
 Opposite directions, X and B, or A and Y pressed in the same report cancel
 out. Select switches between the Mandelbrot set and a Julia set (below), and
-L and R are ignored. Up, Down, A and Y act in the clock cycle the report is
-decoded, the other buttons one cycle later, so a diagonal press moves both
-axes by the step from before the report.
+L and R are ignored.
+
+A report acts over several clock cycles. In the cycle it is decoded, A and Y
+change N and cy takes its first step. cy then takes its remaining steps,
+then cx takes its steps. X/B, Select and Start act in the last cycle: the
+cycle of cx's last step, or, without a cx pan, the cycle after the cy pan
+(or after the press cycle). So both pans of a diagonal press use the step
+from before the report, and Start renders the panned view. Up to a size of
+15 x 15 every pan is one step, and a report takes at most 2 cycles. With
+the reset size a diagonal press takes 160 cycles, and at 2047 x 2047 it
+takes 510 (255 steps per axis). A button pressed while a report is still
+being applied acts as soon as that report is done, if it is still held
+then. With the real Pmod, which takes over 100 us per report, it always
+is.
 
 ### Julia mode
 
@@ -48,7 +64,7 @@ the pixel and c is the Julia constant J = jx + jy*i, the same for the whole
 frame.
 
 Select toggles between the two. Entering Julia mode copies the current frame
-centre (including a D-pad move in the same report) into J and leaves the view
+centre (including a D-pad pan in the same report) into J and leaves the view
 where it is. A Julia set looks like the Mandelbrot set around the point it
 was taken from, so the frame first shows that similarity; zoom out (B) to see
 the whole set. Leaving Julia mode keeps J and the view. Select stops a
@@ -82,11 +98,12 @@ cy + 239 * step for the last. Row 0 therefore has the lowest imaginary part:
 a host that draws row 0 at the top shows the image upside down. When the
 frame is finished, or a view change stops it (a D-pad, X/B, A/Y or Select
 press, or an SPI write to registers 0 to 5, 8 or 9), the scan stops and
-waits for the next Start. Start during a frame restarts it, and Start in the same report as a
-change renders with the change. The left edge of each row is reached without
-a multiplier, by subtracting `step` from cx width/2 times: width/2 + 1 clock
-cycles (401 for width 800) after the previous row's last pixel. Before the
-first row, the bottom edge is reached the same way (height/2 + 1 cycles).
+waits for the next Start. Start during a frame restarts it, and Start in the
+same report as a change renders with the change (after the pans). The left
+edge of each row is reached without a multiplier, by subtracting `step`
+from cx width/2 times: width/2 + 1 clock cycles (401 for width 800) after
+the previous row's last pixel. Before the first row, the bottom edge is
+reached the same way (height/2 + 1 cycles).
 
 The top 28 bits of each pixel coordinate (signed Q4.24, rounded toward minus
 infinity) are evaluated by a sequential core with a single radix-4 (Booth)
@@ -140,7 +157,8 @@ are written over SPI. In gamepad mode SPI writes are ignored. In both modes
 every register can be read over SPI and the pixels are streamed over SPI.
 The registers keep their values across a mode change, so a view found with
 the gamepad can be read over SPI after switching. Change the mode only while
-no frame is rendering.
+no frame is rendering and no gamepad press is being applied (a pan takes up
+to 510 clock cycles).
 
 The SPI slave (`src/spi_slave.v`) uses the Pmod SPI pinout on the
 bidirectional pins: `uio[0]` CS_N, `uio[1]` MOSI, `uio[2]` MISO, `uio[3]`
@@ -218,7 +236,8 @@ Start: the first pixel, at (-1.996, -1.198), is in the stream FIFO about
 690 clock cycles after the Pmod's latch pulse, and the next ones follow
 every 46 cycles at the start of the first row (later pixels take longer, up
 to 481 cycles for a point inside the set at 16 iterations) while the master
-keeps reading the stream. Move the centre with the D-pad, zoom with X (in)
+keeps reading the stream. Pan with the D-pad (an eighth of the frame per
+press; zoom in for finer pans), zoom with X (in)
 and B (out), change the iterations with A (double) and Y (halve), and press
 Start again to render the new view. Press Select (and Start) to render the
 Julia set of the current centre, zoom out with B to see all of it, and press

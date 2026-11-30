@@ -10,7 +10,7 @@ The full datasheet, with register details, timing and test procedures, is in [do
 ## Features
 
 - **Mandelbrot and Julia sets.** Both iterate z → z² + c. Select (or `ctrl` bit 1) switches modes, and entering Julia mode takes the current view centre as the Julia constant.
-- **Gamepad navigation.** The D-pad pans by one pixel per press, X/B zoom in/out (step halved/doubled), A/Y double/halve the iteration count, and Start renders.
+- **Gamepad navigation.** The D-pad pans by an eighth of the frame per press (width/8 or height/8 pixels, a right shift, applied by repeated addition, so no multiplier), X/B zoom in/out (step halved/doubled), A/Y double/halve the iteration count, and Start renders.
 - **SPI control and pixel stream.** Mode 0 or 3, clocked by SCK itself: the hand-over to the 50 MHz clock allows SCK up to 100 MHz, and the simulations run it at up to 62.5 MHz (the RP2040's fastest). There are 16 register addresses: view centre, step, iterations, frame size, control/status, Julia constant, and a 16-bit pixel stream behind a 4-entry FIFO. If the reader is slow, the frame pauses instead of dropping pixels.
 - **Configurable frame.** Up to 2047 x 2047 pixels (800 x 480 after reset) and 1 to 1024 iterations (16 after reset; the `max_iter` register holds iterations minus 1).
 - **Fixed-point arithmetic.** View coordinates are signed Q4.28 and the core computes in Q4.24, so frames stay clean to about 8192x zoom.

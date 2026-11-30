@@ -22,7 +22,7 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   // in SPI mode gamepad presses are. In both modes the pixels are only output
   // through the SPI stream, and every register can be read over SPI.
   // Registers keep their values across a mode change. Change it only while
-  // no frame is rendering.
+  // no frame is rendering and no gamepad report is being applied (pad_busy).
   reg [1:0] mode_sync;
   wire spi_mode = mode_sync[1];
 

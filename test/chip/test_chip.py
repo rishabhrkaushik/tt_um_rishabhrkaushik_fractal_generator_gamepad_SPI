@@ -28,7 +28,8 @@ from mandel_model import (CTRL_JULIA, CTRL_START, PAD_BITS, PAD_ORDER,
                           REG_CTRL, REG_CX, REG_CY, REG_HEIGHT, REG_ITER,
                           REG_JX, REG_JY, REG_STEP, REG_STREAM, REG_WIDTH,
                           Regs, ascii_view, frame_points, pad_report,
-                          pixel_period, q4_28, render, u32)
+                          pan_steps, pixel_period, press_cycles, q4_28,
+                          render, s32, u32)
 from tt_drivers import CLK_NS, MODE, MOSI, RTL, SCK, RtlMonitor, Spi, TT
 
 NAMES = {0: "cx", 1: "cy", 2: "step", 3: "max_iter", 4: "width",
@@ -299,6 +300,20 @@ def watch_first_change(tt, sig):
         await sig.value_change
         await ReadOnly()
         seen.append(tt.cycle)
+
+    return cocotb.start_soon(watch()), seen
+
+
+def watch_changes(tt, sig):
+    """Record (clock, unsigned value) of every change of sig until the
+    task is cancelled; returns (task, list)."""
+    seen = []
+
+    async def watch():
+        while True:
+            await sig.value_change
+            await ReadOnly()
+            seen.append((tt.cycle, int(sig.value)))
 
     return cocotb.start_soon(watch()), seen
 
@@ -601,8 +616,8 @@ async def test_05_move_to_gamepad_mode(dut, st):
 @story_test()
 async def test_06_buttons_one_at_a_time(dut, st):
     """Gamepad mode, the 12 x 8 whole-set view: press and release each
-    button alone and read the result over SPI. D-pad moves the centre one
-    step, X/B halve/double the step, A/Y double/halve N, Select toggles
+    button alone and read the result over SPI. D-pad pans the centre by an
+    eighth of the frame (one step at 12 x 8), X/B halve/double the step, A/Y double/halve N, Select toggles
     Julia mode (jx/jy = centre), L/R do nothing, Start renders the frame."""
     tt = TT(dut)
     await tt.start(spi_mode=True)
@@ -680,7 +695,9 @@ async def test_07_gamepad_edge_cases(dut, st):
     """Hold (acts once), several buttons in one report (diagonal, opposite
     pairs cancel, move + zoom uses the old step, Start + move renders the
     moved view), a press stopping a frame, the step and N limits, wrap at
-    +/-8, an absent pad, 24-bit and short reports, presses in SPI mode."""
+    +/-8, an absent pad, 24-bit and short reports, presses in SPI mode;
+    pans of an eighth of the frame (one step per cycle, cy then cx, sizes
+    below 8, the largest size, a press during a pan, Start + diagonal)."""
     tt = TT(dut)
     await tt.start(spi_mode=True)
     st.step("reset released; setup: the gamepad view over SPI")
@@ -804,6 +821,147 @@ async def test_07_gamepad_edge_cases(dut, st):
     await pad.press("down")
     await check_regs(tt, st, regs, addrs=[REG_CY])
     assert regs.cy == before.cy - regs.step
+
+    top = dut.user_project
+
+    def expected_changes(before, pressed, edge):
+        """Model: (clock, value) of every cy, cx and step change of a
+        report whose press cycle ends at clock edge `edge`."""
+        ny, cx_first, last = press_cycles(pressed, before.width,
+                                          before.height)
+        s = before.step
+        dy = s if "up" in pressed else -s
+        dx = s if "right" in pressed else -s
+        nx = pan_steps(before.width) if ("left" in pressed) != \
+            ("right" in pressed) else 0
+        after = before.copy()
+        after.press(pressed)
+        return {
+            "cy_q4_28": [(edge + k, u32(before.cy + (k + 1) * dy))
+                         for k in range(ny)],
+            "cx_q4_28": [(edge + cx_first + j, u32(before.cx + (j + 1) * dx))
+                         for j in range(nx)],
+            "step": ([(edge + last, u32(after.step))]
+                     if after.step != before.step else []),
+        }, last
+
+    async def timed_press(*buttons):
+        """Press and release; RTL: every cy/cx step and the step change in
+        the model's cycle. Then read back cx, cy and step."""
+        before = regs.copy()
+        pressed = set(buttons)
+        if RTL:
+            w = {n: watch_changes(tt, getattr(top, n))
+                 for n in ("cy_q4_28", "cx_q4_28", "step")}
+        rise = await pad.report(*buttons)
+        exp, last = expected_changes(before, pressed, rise + 4)
+        await pad.report()
+        await tt.cycles(max(0, rise + 4 + last + 2 - tt.cycle))
+        if RTL:
+            for n, (task, seen) in w.items():
+                task.cancel()
+                assert seen == exp[n], f"{n}: {seen} != {exp[n]}"
+            ny, cx_first, _ = press_cycles(pressed, before.width,
+                                           before.height)
+            parts = []
+            if exp["cy_q4_28"]:
+                parts.append(f"cy steps at clocks {rise + 4}..{rise + 3 + ny}")
+            if exp["cx_q4_28"]:
+                parts.append(f"cx steps at clocks {rise + 4 + cx_first}.."
+                             f"{rise + 4 + last}")
+            if exp["step"]:
+                parts.append(f"step changes at clock {rise + 4 + last}")
+            st.step(f"  latch rose in clock {rise}: " + ", ".join(parts))
+        await check_regs(tt, st, regs, addrs=[REG_CX, REG_CY, REG_STEP])
+
+    st.step("pans: 100 x 20 frame, Right/Left pan 100 >> 3 = 12 steps, "
+            "Up/Down 20 >> 3 = 2, one step per cycle, cy before cx")
+    await spi_setup(REG_WIDTH, 100)
+    await spi_setup(REG_HEIGHT, 20)
+    step0 = regs.step
+    for combo in (("right",), ("down", "left", "x"), ("up", "b")):
+        st.step(f"  press {'+'.join(combo)}")
+        await timed_press(*combo)
+    # Down + Left + X panned with the old step, then halved it; Up + B
+    # panned with the half step and doubled it back.
+    assert regs.step == step0
+
+    st.step("pans: 7 x 5 frame, sizes below 8: one step each")
+    await spi_setup(REG_WIDTH, 7)
+    await spi_setup(REG_HEIGHT, 5)
+    before = regs.copy()
+    await timed_press("up", "right")
+    assert (regs.cx, regs.cy) == (s32(before.cx + before.step),
+                                  s32(before.cy + before.step))
+
+    st.step("pans: 2047 x 2047 frame, 255 steps; a press arriving during a "
+            "pan waits for it")
+    await spi_setup(REG_WIDTH, 2047)
+    await spi_setup(REG_HEIGHT, 2047)
+    before = regs.copy()
+    if RTL:
+        w = {n: watch_changes(tt, getattr(top, n))
+             for n in ("cy_q4_28", "cx_q4_28")}
+    rise1 = await pad.report("right")
+    _, _, last1 = press_cycles({"right"}, regs.width, regs.height)
+    mid = regs.copy()
+    rise2 = await pad.report("right", "up")  # Up is new; Right still held.
+    st.step(f"  Right latched at clock {rise1} (cx pans until clock "
+            f"{rise1 + 4 + last1}), Right + Up latched at clock {rise2}")
+    assert rise2 + 3 < rise1 + 4 + last1, "Up arrived after the pan"
+    edge2 = rise1 + 4 + last1 + 1  # Up's press cycle: right after the pan.
+    _, _, last2 = press_cycles({"up"}, regs.width, regs.height)
+    # Up is still held when the pan ends (a real Pmod report takes over
+    # 100 us, a pan at most 510 cycles); a press and release both within a
+    # pan would not be seen.
+    await tt.cycles(max(0, edge2 + 2 - tt.cycle))
+    await pad.report()
+    await tt.cycles(max(0, edge2 + last2 + 2 - tt.cycle))
+    if RTL:
+        exp1, _ = expected_changes(before, {"right"}, rise1 + 4)
+        exp2, _ = expected_changes(mid, {"up"}, edge2)
+        for n, (task, seen) in w.items():
+            task.cancel()
+            assert seen == exp1[n] + exp2[n], \
+                f"{n}: {seen[:3]}..{seen[-3:]} ({len(seen)} changes)"
+        st.step(f"  cx steps at clocks {rise1 + 5}..{rise1 + 4 + last1}, "
+                f"Up acts after it: cy steps at clocks {edge2}.."
+                f"{edge2 + last2}")
+    await check_regs(tt, st, regs, addrs=[REG_CX, REG_CY])
+    assert regs.cx == s32(before.cx + 255 * before.step)
+    assert regs.cy == s32(before.cy + 255 * before.step)
+
+    st.step("pans: 16 x 16 frame, Start + Up + Right: 2 + 2 steps, then the "
+            "frame renders the panned view")
+    for addr, value in ((REG_WIDTH, 16), (REG_HEIGHT, 16),
+                        (REG_CX, PAD_VIEW["cx"]), (REG_CY, PAD_VIEW["cy"]),
+                        (REG_STEP, q4_28(0.125))):
+        await spi_setup(addr, u32(value))
+    before = regs.copy()
+    pressed = {"start", "up", "right"}
+    _, _, last = press_cycles(pressed, regs.width, regs.height)
+    if RTL:
+        w_state = watch_first_change(tt, top.state)
+        w = {n: watch_changes(tt, getattr(top, n))
+             for n in ("cy_q4_28", "cx_q4_28")}
+    rise = await pad.report(*pressed)
+    exp = regs.render()
+    await pad.report()
+    if RTL:
+        exp_ch, _ = expected_changes(before, pressed, rise + 4)
+        for n, (task, seen) in w.items():
+            task.cancel()
+            assert seen == exp_ch[n], f"{n}: {seen} != {exp_ch[n]}"
+        assert w_state[1] == [rise + 4 + last], (rise, w_state[1])
+        st.step(f"  latch rose in clock {rise}: cy steps at clocks "
+                f"{rise + 4}..{rise + 5}, cx at {rise + 6}..{rise + 7}, "
+                f"frame scan starts (state) at clock {rise + 4 + last}")
+    got = await stream_pixels(tt, len(exp), regs.max_iter)
+    st.step(f"  {len(got)} pixels read")
+    st.log("frame:\n" + flipped_ascii(got, regs.width, regs.max_iter))
+    assert got == exp
+    await wait_idle(tt, regs, spi_mode=False)
+    await check_regs(tt, st, regs, addrs=[REG_CX, REG_CY])
 
 
 @story_test(expect_fail=True, skip=not RTL)

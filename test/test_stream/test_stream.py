@@ -61,7 +61,8 @@ sys.path.insert(0, TEST)  # mandel_model.py
 
 from mandel_model import (CTRL_JULIA, CTRL_START, PAD_BITS,  # noqa: E402
                           REG_CTRL, REG_HEIGHT, REG_JX, REG_JY, REG_WIDTH,
-                          Regs, frame_cycles, q4_28, render_np, u32)
+                          Regs, frame_cycles, pan_steps, press_cycles,
+                          q4_28, render_np, u32)
 
 SRC = os.path.join(TEST, "..", "src")
 SOURCES = ["tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI.v", "mandelbrot_core.v", "gamepad_pmod.v",
@@ -120,9 +121,16 @@ class Script:
         for b in buttons:
             bits |= 1 << PAD_BITS[b]
         for _ in range(times):
-            self.lines += [f"pad {bits:03x}", "pad 000"]
+            self.lines.append(f"pad {bits:03x}")
             if not self.spi_mode:
+                # Hold the buttons until the pans are done (a press that
+                # comes and goes during a pan would not be seen).
+                last = press_cycles(set(buttons), self.regs.width,
+                                    self.regs.height)[2]
+                if last > 1:
+                    self.lines.append(f"ticks {last}")
                 self.regs.press(set(buttons))
+            self.lines.append("pad 000")
         return self
 
     def spi(self, addr, value):
@@ -151,11 +159,15 @@ class Script:
         return self
 
     def pan_to(self, x, y):
-        """D-pad presses (diagonals first) to the centre nearest (x, y),
-        one step per press at the current step."""
+        """D-pad presses (diagonals first) to the centre nearest (x, y)
+        that whole presses reach: a press pans an eighth of the frame
+        (pan_steps of the width or height) at the current step, so pan at
+        a deeper zoom to get closer."""
         step = self.regs.step
-        dx = round((q4_28(x) - self.regs.cx) / step)
-        dy = round((q4_28(y) - self.regs.cy) / step)
+        dx = round((q4_28(x) - self.regs.cx) /
+                   (pan_steps(self.regs.width) * step))
+        dy = round((q4_28(y) - self.regs.cy) /
+                   (pan_steps(self.regs.height) * step))
         h = "right" if dx > 0 else "left"
         v = "up" if dy > 0 else "down"
         diag = min(abs(dx), abs(dy))
@@ -168,7 +180,7 @@ class Script:
         return self
 
     def pan(self, dx, dy):
-        """Pan by whole pixels (one press = one pixel)."""
+        """dx, dy D-pad presses, each an eighth of the frame."""
         if dx:
             self.press("right" if dx > 0 else "left", times=abs(dx))
         if dy:
@@ -247,13 +259,14 @@ def jobs():
                   .iterations(n)
                   .shot(f"0{i}_default_1x_n{n}", f"default 1x, N={n}")))
 
-    # ii. Seahorse valley: gamepad pans at 1x, zoom 8x, fine pans, then a
-    # pan of a quarter screen right and up and a frame there.
+    # ii. Seahorse valley: gamepad pans at 1x, zoom 8x, finer pans (a press
+    # pans an eighth of the frame), then two presses right and up (a
+    # quarter screen) and a frame there.
     j.append(("seahorse_pad", Script()
               .pan_to(*SEAHORSE).zoom(3).pan_to(*SEAHORSE).iterations(64)
               .shot("05_seahorse_8x_n64", "seahorse valley 8x, N=64 "
                     "(gamepad pans + zoom)")
-              .pan(200, 120)
+              .pan(2, 2)
               .shot("06_seahorse_8x_n64_pan", "seahorse valley 8x, N=64, "
                     "panned +200, +120 px")))
     # Exact coordinates over SPI: deeper zoom / more iterations.
@@ -307,15 +320,17 @@ def jobs():
               .shot("17_spiral_65536x_n512", "seahorse spiral 65536x, N=512 "
                     "(below Q4.24 pixel resolution)")))
 
-    # Julia sets (z0 = pixel, c = J). With the gamepad: pan to the seahorse
-    # valley, Select takes the centre as J (Q4.24), pan back to 0 + 0i and
-    # render; then 4x zoom on a spiral arm, still in Julia mode, and Select
-    # back to the Mandelbrot set at the same view.
+    # Julia sets (z0 = pixel, c = J). With the gamepad: zoom 8x so that the
+    # pans are fine enough, pan to the seahorse valley, Select takes the
+    # centre as J (Q4.24), pan back to 0 + 0i, zoom out and render; then 4x
+    # zoom on a spiral arm, still in Julia mode, and Select back to the
+    # Mandelbrot set at the same view.
     j.append(("julia_pad", Script()
-              .pan_to(*SEAHORSE).press("select").pan_to(0, 0).iterations(64)
+              .zoom(3).pan_to(*SEAHORSE).press("select").pan_to(0, 0)
+              .zoom(-3).iterations(64)
               .shot("18_julia_seahorse_1x_n64", "Julia 1x, N=64 (gamepad: "
                     "pans, Select at the seahorse valley)")
-              .pan_to(*JULIA_ARM).zoom(2).iterations(256)
+              .zoom(2).pan_to(*JULIA_ARM).iterations(256)
               .shot("19_julia_seahorse_4x_n256", "Julia 4x, N=256 (gamepad "
                     "pans + zoom)")
               .press("select")
