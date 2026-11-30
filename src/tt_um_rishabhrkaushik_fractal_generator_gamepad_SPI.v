@@ -61,11 +61,15 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
 
   // A press is a 0 -> 1 change of a button in the latched gamepad report.
   // Holding a button acts once; repeated reports with the button still held
-  // do not act again. Presses are ignored in SPI mode.
-  // {select, y, a, b, x, start, up, down, left, right} from the previous
-  // cycle.
+  // do not act again. Presses are ignored in SPI mode. While a report is
+  // still being applied (pad_busy, see the report sequence below) pad_prev
+  // is frozen and no press acts, so a button pressed meanwhile acts as soon
+  // as it is done.
+  // {select, y, a, b, x, start, up, down, left, right} from the last cycle
+  // that was not busy.
   reg [9:0] pad_prev;
-  wire pad_en = !spi_mode;
+  wire pad_busy;
+  wire pad_en = !spi_mode && !pad_busy;
   wire select_pressed = pad_en && pad_select && !pad_prev[9];
   wire y_pressed     = pad_en && pad_y     && !pad_prev[8];
   wire a_pressed     = pad_en && pad_a     && !pad_prev[7];
@@ -77,18 +81,34 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   wire left_pressed  = pad_en && pad_left  && !pad_prev[1];
   wire right_pressed = pad_en && pad_right && !pad_prev[0];
 
-  // A report acts over two cycles, so that one adder serves both cx and cy
-  // (see the shared adder below): up/down move cy and A/Y change max_iter in
-  // the press cycle; left/right move cx, X/B change step, Select toggles
-  // Julia mode and Start starts the frame one cycle later. Both moves of a
-  // diagonal press therefore use the old step, and Start renders the moved
-  // centre with the new step and mode.
-  reg select_pressed_d;
-  reg right_pressed_d;
-  reg left_pressed_d;
-  reg x_pressed_d;
-  reg b_pressed_d;
-  reg start_pressed_d;
+  // Report sequence. The D-pad pans the view by about an eighth of the
+  // frame: up/down move cy by height/8 steps and right/left move cx by
+  // width/8 steps (the size shifted right by 3, at least one step). The
+  // steps are taken one per cycle on the shared adder (see below), so a pan
+  // needs no multiplier and is always a whole number of pixels. A report
+  // therefore acts over several cycles:
+  //   press cycle: A/Y change max_iter, cy takes its first step;
+  //   then:        cy takes its remaining steps, then cx takes its steps;
+  //   last cycle:  X/B change step, Select toggles Julia mode and Start
+  //                starts the frame. This is the cycle of the last cx step,
+  //                or without a cx pan the cycle after the press cycle or
+  //                after the last cy step.
+  // Both pans of a diagonal press therefore use the old step, and Start
+  // renders the moved centre with the new step and mode. With a 15 x 15
+  // frame or smaller every pan is one step: cy moves in the press cycle, cx
+  // and the rest one cycle later. At the largest size (2047 / 8 = 255 steps
+  // per axis) a diagonal press takes 510 cycles.
+  reg       pan_y;        // cy steps after the press cycle remain.
+  reg       pan_y_down;   // Their direction: down (subtract the step).
+  reg       tail;         // The report's cx pan and last cycle are pending.
+  reg       pan_x;        // The tail pans cx ...
+  reg       pan_x_left;   // ... to the left (subtract the step).
+  reg [7:0] pan_cnt;      // Steps taken so far on the axis that is panning.
+  reg       halve_pend;   // For the last cycle: X (without B),
+  reg       double_pend;  // B (without X),
+  reg       select_pend;  // Select,
+  reg       start_pend;   // Start.
+  assign pad_busy = pan_y || tail;
 
   // SPI slave on the bidirectional Pmod (Pmod SPI pinout): uio[0] CS_N,
   // uio[1] MOSI, uio[2] MISO, uio[3] SCK. See spi_slave.v for the protocol.
@@ -170,17 +190,35 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   wire [10:0] wr_hght_value  = spi_wr_data[10:0] == 11'd0 ? 11'd1 :
                                spi_wr_data[10:0];
 
+  // Frame size in pixels, 1 .. 2047 x 1 .. 2047 (SPI writes of 0 store 1).
+  reg [10:0] width;
+  reg [10:0] height;
+
+  // Report sequence (see above). cy steps in the press cycle (move_y_first)
+  // and while pan_y is set; the tail follows: cx steps while pan_x is set,
+  // and tail_last is the report's last cycle. pan_len is the length of the
+  // pan that is stepping; the step that brings pan_cnt + 1 up to it is the
+  // last (also when the size is below 8 and pan_len is 0: one step).
+  wire move_y_first = up_pressed != down_pressed;
+  wire move_y       = move_y_first || pan_y;
+  wire tail_now     = tail && !pan_y;
+  wire move_x       = tail_now && pan_x;
+  wire [7:0] pan_len  = move_y ? height[10:3] : width[10:3];
+  wire       pan_last = {1'b0, pan_cnt} + 9'd1 >= {1'b0, pan_len};
+  wire       tail_last = tail_now && (!pan_x || pan_last);
+
   // Coordinate increment, signed Q4.28, 327 * 2^12 = 0x147000 (0.0049896)
   // after reset: 0.005 rounded down to a multiple of 2^12, so the 800 x 480
   // frame lies within +/-2, +/-1.2 and 12 halvings are exact (327 = 4096x
-  // zoom), and doubling back returns exactly to the reset value. It is both
-  // the distance cx/cy move per D-pad press and the distance between pixels. X halves it (zoom in) and B doubles it (zoom out), one press at a
+  // zoom), and doubling back returns exactly to the reset value. It is the
+  // distance between pixels, and so the distance of each step of a D-pad
+  // pan. X halves it (zoom in) and B doubles it (zoom out), one press at a
   // time. It stays within 1 .. 2^30 so it never reaches zero or turns
   // negative; a press that would leave that range does nothing, and SPI
   // writes are clamped to it. X and B in the same report cancel out.
   reg signed [31:0] step;
-  wire step_halve  = x_pressed_d && !b_pressed_d && step[31:1] != 31'd0;
-  wire step_double = b_pressed_d && !x_pressed_d && !step[30];
+  wire step_halve  = tail_last && halve_pend && step[31:1] != 31'd0;
+  wire step_double = tail_last && double_pend && !step[30];
   wire step_change = step_halve || step_double;
   wire signed [31:0] step_next = wr_step     ? wr_step_value :
                                  step_halve  ? step >>> 1 :
@@ -201,14 +239,11 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
                              iter_double ? {max_iter[8:0], 1'b1} :
                              iter_halve  ? max_iter >> 1 : max_iter;
 
-  // Frame size in pixels, 1 .. 2047 x 1 .. 2047 (SPI writes of 0 store 1).
-  reg [10:0] width;
-  reg [10:0] height;
-
-  // Centre of the frame, signed Q4.28. Both start at 0 + 0i. Up/down move cy
-  // and right/left move cx by one step (one pixel) per press. Opposite presses
-  // in the same report cancel out. Every value written over SPI is a valid
-  // Q4.28 coordinate in [-8, 8).
+  // Centre of the frame, signed Q4.28. Both start at 0 + 0i. Up/down pan cy
+  // by max(1, height >> 3) steps and right/left pan cx by
+  // max(1, width >> 3) steps per press, one step (one pixel) per cycle (see
+  // the report sequence). Opposite presses in the same report cancel out.
+  // Every value written over SPI is a valid Q4.28 coordinate in [-8, 8).
   //
   // All coordinate arithmetic (cx/cy moves and the frame scan below) is
   // two's-complement modulo 16: the plane wraps from just below +8 to -8
@@ -218,8 +253,6 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   // mod 16), mapped into [-8, 8).
   reg signed [31:0] cx_q4_28;
   reg signed [31:0] cy_q4_28;
-  wire move_x = right_pressed_d != left_pressed_d;
-  wire move_y = up_pressed != down_pressed;
   wire signed [31:0] add_sum;  // Shared adder output, see below.
   wire signed [31:0] cx_next = wr_cx  ? spi_wr_data :
                                move_x ? add_sum : cx_q4_28;
@@ -228,14 +261,14 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
 
   // Fractal. Mandelbrot (julia = 0, after reset): z0 = 0, c = pixel.
   // Julia (julia = 1): z0 = pixel, c = jx + jy*i. Select toggles it; when it
-  // enters Julia mode, the frame centre (with the cx move of the same
-  // report) becomes the Julia constant, and the view stays where it is.
+  // enters Julia mode, the frame centre (after the pans of the same report)
+  // becomes the Julia constant, and the view stays where it is.
   // In SPI mode every ctrl write sets it from bit 1, and jx/jy are written
   // directly. The Julia constant is kept at the core's Q4.24 precision.
   reg julia;
   reg signed [27:0] jx;
   reg signed [27:0] jy;
-  wire julia_toggle = select_pressed_d;
+  wire julia_toggle = tail_last && select_pend;
   wire julia_enter  = julia_toggle && !julia;
   wire julia_next   = wr_ctrl      ? spi_wr_data[1] :
                       julia_toggle ? !julia : julia;
@@ -245,7 +278,8 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
                       (wr_ctrl && spi_wr_data[1] != julia);
 
   // Frame start/stop from the gamepad or (in SPI mode) the ctrl register.
-  wire frame_start = start_pressed_d || (wr_ctrl && spi_wr_data[0]);
+  wire frame_start = (tail_last && start_pend) ||
+                     (wr_ctrl && spi_wr_data[0]);
   wire frame_stop  = move_x || move_y || step_change || iter_change ||
                      julia_toggle || spi_param_wr ||
                      (wr_ctrl && !spi_wr_data[0]);
@@ -257,9 +291,10 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   // + width/2 * step instead). x increases along
   // a row, y increases from row to row. When the frame is finished, or cx/cy,
   // step or max_iter change, the scan stops and waits for the next Start
-  // press. Start during a frame restarts it; Start together with an X/B/A/Y
-  // press renders with the new step or max_iter (both are loaded before the
-  // first ROW_SETUP cycle).
+  // press. Start during a frame restarts it; Start together with a D-pad or
+  // X/B/A/Y press renders the moved view with the new step or max_iter
+  // (Start waits for the pans, and the step is loaded before the first
+  // ROW_SETUP cycle).
   //
   // The left edge of a row is reached without a multiplier: px is loaded with
   // cx and then step is subtracted width/2 times (ROW_SETUP, width/2 + 1
@@ -291,20 +326,21 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   wire frame_last = y_cnt == height - 11'd1;
 
   // Shared adder: add_sum = add_a +/- step. One user per cycle, in priority
-  // order: a cy move, a cx move (a cycle after the cy move of the same
-  // report), otherwise the frame scan (ROW_SETUP: py or px - step; RENDER:
-  // px + step along a row, py + step at the end of a row). A move stops the
-  // frame, so the scan never needs the adder in the same cycle. Only one of
-  // up/down or right/left can be set when its move is used.
+  // order: a cy pan step, a cx pan step (cx pans after the cy pan of the
+  // same report), otherwise the frame scan (ROW_SETUP: py or px - step;
+  // RENDER: px + step along a row, py + step at the end of a row). A pan
+  // step stops the frame, and Start waits until the pans are done, so the
+  // scan never needs the adder in the same cycle. Only one of up/down can be
+  // set when the first cy step is taken.
   reg signed [31:0] add_a;
   reg add_sub;
   always @* begin
     if (move_y) begin
       add_a = cy_q4_28;
-      add_sub = down_pressed;
+      add_sub = pan_y ? pan_y_down : down_pressed;
     end else if (move_x) begin
       add_a = cx_q4_28;
-      add_sub = left_pressed_d;
+      add_sub = pan_x_left;
     end else if (state == ROW_SETUP) begin
       add_a = setup_y ? py_q4_28 : px_q4_28;
       add_sub = 1'b1;
@@ -334,24 +370,55 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
   // The reset is applied last, so it only overrides the registers it lists.
   // x_cnt, y_cnt, setup_y, px_q4_28 and py_q4_28 have no reset: a frame
   // start loads them before RENDER/ROW_SETUP reads them, so they need no
-  // reset gating.
+  // reset gating. Likewise pan_y_down, pan_x, pan_x_left and the *_pend
+  // flags are loaded in every cycle that is not busy (all 0 without a
+  // press, including during reset) and only read while busy.
   always @(posedge clk) begin
     mode_sync <= {mode_sync[0], ui_in[7]};
     req_sync <= {req_sync[1:0], spi_req_toggle};
-    pad_prev <= {pad_select, pad_y, pad_a, pad_b, pad_x, pad_start, pad_up,
-                 pad_down, pad_left, pad_right};
-    select_pressed_d <= select_pressed;
-    right_pressed_d <= right_pressed;
-    left_pressed_d <= left_pressed;
-    x_pressed_d <= x_pressed;
-    b_pressed_d <= b_pressed;
-    start_pressed_d <= start_pressed;
+    if (!pad_busy)
+      pad_prev <= {pad_select, pad_y, pad_a, pad_b, pad_x, pad_start, pad_up,
+                   pad_down, pad_left, pad_right};
+
+    // Report sequence (see the top). pan_cnt counts the steps of the pan
+    // that is stepping and is 0 again after its last step.
+    if (pan_y) begin
+      if (pan_last) begin
+        pan_y <= 1'b0;
+        pan_cnt <= 8'd0;
+      end else begin
+        pan_cnt <= pan_cnt + 8'd1;
+      end
+    end else if (tail) begin
+      if (tail_last) begin
+        tail <= 1'b0;
+        pan_cnt <= 8'd0;
+      end else begin
+        pan_cnt <= pan_cnt + 8'd1;
+      end
+    end else begin
+      // Press cycle (or no press): cy takes its first step now; the rest of
+      // the report is stored for the following cycles.
+      pan_y <= move_y_first && !pan_last;
+      pan_cnt <= {7'd0, move_y_first && !pan_last};
+      pan_y_down <= down_pressed;
+      tail <= right_pressed || left_pressed || x_pressed || b_pressed ||
+              select_pressed || start_pressed;
+      pan_x <= right_pressed != left_pressed;
+      pan_x_left <= left_pressed;
+      halve_pend <= x_pressed && !b_pressed;
+      double_pend <= b_pressed && !x_pressed;
+      select_pend <= select_pressed;
+      start_pend <= start_pressed;
+    end
+
     step <= step_next;
     max_iter <= max_iter_next;
     cx_q4_28 <= cx_next;
     cy_q4_28 <= cy_next;
     julia <= julia_next;
-    // cy moved in the press cycle, cx moves now (cx_next).
+    // In the last cycle of a report cy has finished its pan and cx may take
+    // its last step now (cx_next).
     if (julia_enter || wr_jx) jx <= julia_enter ? cx_next[31:4] :
                                                  spi_wr_data[31:4];
     if (julia_enter || wr_jy) jy <= julia_enter ? cy_q4_28[31:4] :
@@ -360,8 +427,8 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
     if (wr_hght) height <= wr_hght_value;
 
     if (frame_start) begin
-      // Start comes with the cx move of its report (cy moved a cycle
-      // earlier): render the new centre.
+      // Start comes in the last cycle of its report, with the last cx step
+      // (cy has finished its pan): render the new centre.
       px_q4_28 <= cx_next;
       py_q4_28 <= cy_next;
       x_cnt <= 11'd0;
@@ -411,12 +478,9 @@ module tt_um_rishabhrkaushik_fractal_generator_gamepad_SPI (
       mode_sync <= 2'b0;
       req_sync <= 3'b0;
       pad_prev <= 10'b0;
-      select_pressed_d <= 1'b0;
-      right_pressed_d <= 1'b0;
-      left_pressed_d <= 1'b0;
-      x_pressed_d <= 1'b0;
-      b_pressed_d <= 1'b0;
-      start_pressed_d <= 1'b0;
+      pan_y <= 1'b0;
+      tail <= 1'b0;
+      pan_cnt <= 8'd0;
       cx_q4_28 <= 32'sd0;
       cy_q4_28 <= 32'sd0;
       julia <= 1'b0;

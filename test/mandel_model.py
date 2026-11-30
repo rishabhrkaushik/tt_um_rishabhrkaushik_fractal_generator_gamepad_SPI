@@ -323,6 +323,29 @@ def spi_step_value(v):
     return v
 
 
+def pan_steps(size):
+    """Steps (pixels) of one D-pad pan along an axis of `size` pixels:
+    size >> 3 (an eighth of the frame), at least 1."""
+    return max(1, size >> 3)
+
+
+def press_cycles(pressed, width, height):
+    """When a report with the newly pressed buttons `pressed` acts, in
+    cycles counted from its press cycle (0, the cycle in which A/Y act):
+    returns (ny, cx_first, last). cy steps in cycles 0 .. ny - 1, cx (if it
+    pans) in cx_first .. last, and X/B, Select and Start act in cycle last.
+    The next press can act in cycle last + 1 at the earliest; a press in a
+    report that arrives earlier waits until then."""
+    up, down = "up" in pressed, "down" in pressed
+    left, right = "left" in pressed, "right" in pressed
+    ny = pan_steps(height) if up != down else 0
+    nx = pan_steps(width) if left != right else 0
+    tail = bool(pressed & {"left", "right", "x", "b", "select", "start"})
+    cx_first = max(ny, 1)
+    last = cx_first + nx - 1 if nx else (cx_first if tail else max(ny - 1, 0))
+    return ny, cx_first, last
+
+
 def spi_size_value(v):
     """Width/height stored by an SPI write: bits 10:0, 0 stores 1."""
     return (v & 0x7FF) or 1
@@ -390,16 +413,20 @@ class Regs:
         """Apply one gamepad report whose newly pressed buttons are the set
         `pressed` (0 -> 1 changes). Returns True if it starts a frame.
 
-        Moves use the step from before the report (cy in the press cycle,
-        cx and the step change one cycle later, both with the old step).
+        Up/down pan cy and right/left pan cx by an eighth of the frame,
+        pan_steps(height) or pan_steps(width) steps, one step per cycle (cy
+        first, then cx), all with the step from before the report; the
+        step changes after the pans (see press_cycles).
         """
         step = self.step
         up, down = "up" in pressed, "down" in pressed
         left, right = "left" in pressed, "right" in pressed
         if up != down:
-            self.cy = s32(self.cy + (step if up else -step))
+            d = pan_steps(self.height) * step
+            self.cy = s32(self.cy + (d if up else -d))
         if left != right:
-            self.cx = s32(self.cx + (step if right else -step))
+            d = pan_steps(self.width) * step
+            self.cx = s32(self.cx + (d if right else -d))
         x, b = "x" in pressed, "b" in pressed
         if x and not b and step >> 1:
             self.step = step >> 1
@@ -411,7 +438,7 @@ class Regs:
         elif y and not a and self.max_iter & 1:
             self.max_iter >>= 1
         if "select" in pressed:
-            # Entering Julia mode: the (moved) centre becomes J.
+            # Entering Julia mode: the (panned) centre becomes J.
             if not self.julia:
                 self.jx = s32(self.cx & J_MASK)
                 self.jy = s32(self.cy & J_MASK)
